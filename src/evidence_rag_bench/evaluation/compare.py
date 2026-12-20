@@ -9,6 +9,7 @@ from pydantic import TypeAdapter
 from evidence_rag_bench.config import get_settings
 from evidence_rag_bench.evaluation.cases import EvaluationCase, cases_sha256, load_cases
 from evidence_rag_bench.evaluation.metrics import retrieval_metrics
+from evidence_rag_bench.evaluation.output import write_report
 from evidence_rag_bench.evaluation.runner import (
     BenchmarkReport,
     CaseResult,
@@ -87,7 +88,7 @@ def _scores(case: EvaluationCase, trace: Trace, k: int) -> dict[str, float]:
     gold = set(case.gold_chunk_ids)
     return {
         "correct_decision": int((trace.status == "answer") == bool(gold)),
-        "gold_citations": len(citations & gold),
+        "gold_citations": len(citations & gold & set(chunks)),
         "unsupported_citations": len(citations - gold),
         "invalid_citations": len(citations - set(chunks)),
     }
@@ -154,9 +155,7 @@ def main(argv: list[str] | None = None) -> int:
             Path.cwd(),
         )
         if args.output:
-            args.output.parent.mkdir(parents=True, exist_ok=True)
-            with args.output.open("x", encoding="utf-8") as stream:
-                json.dump(diff, stream, ensure_ascii=False, indent=2)
+            write_report(args.output, json.dumps(diff, ensure_ascii=False, indent=2))
     except (ValueError, OSError) as exc:
         parser.error(str(exc))
 

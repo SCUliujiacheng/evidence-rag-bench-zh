@@ -100,7 +100,10 @@ def prepare_resources(project_root: Path, resource_dir: Path, *, mobile: bool = 
     )
     web = resource_dir / "web"
     web.mkdir(exist_ok=True)
-    for filename in ("index.html", "app.js", "styles.css", "favicon.svg"):
+    files = ["index.html", "app.js", "styles.css", "favicon.svg"]
+    if not mobile:
+        files.extend(["my-files.js", "local-worker.js"])
+    for filename in files:
         shutil.copyfile(
             project_root / "src" / "evidence_rag_bench" / "ui" / filename, web / filename
         )
@@ -112,7 +115,9 @@ def prepare_resources(project_root: Path, resource_dir: Path, *, mobile: bool = 
             else "Searches run on this device over the saved English and Chinese corpora, with no API key. Full benchmark evaluation and semantic reranking require the desktop/source edition."
         )
         page.write_text(
-            page.read_text(encoding="utf-8").replace(
+            page.read_text(encoding="utf-8")
+            .replace('<script src="/my-files.js"></script>', "")
+            .replace(
                 "<main>", f'<main><p id="mobile-edition-note" class="result-note">{notice}</p>', 1
             ),
             encoding="utf-8",

@@ -146,3 +146,39 @@ code, pre { font-family: "SFMono-Regular", Consolas, "Liberation Mono", monospac
   .empty-state { padding: 35px 0 50px; }
   .result-note { padding-top: 20px; margin-top: 20px; }
 }
+
+.open-files, .file-actions button {
+  font-size: 14px;
+  color: var(--forest);
+  background: #f3f8f5;
+  border: 1px solid #b6c9bc;
+  border-radius: 4px;
+  padding: 8px 14px;
+  min-height: 40px;
+  cursor: pointer;
+}
+.open-files { margin-top: 16px; }
+.open-files:hover, .file-actions button:enabled:hover { background: #e3f0e6; }
+.file-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
+.file-actions:empty { margin: 0; }
+.passage mark { background: #f9e9a9; color: inherit; }
+.file-actions button:disabled { cursor: default; opacity: .55; }
+.file-panel {
+  font-size: 14px; line-height: 1.55;
+  margin-bottom: 20px; padding-bottom: 16px; border-bottom: 1px solid var(--line);
+  overflow-wrap: anywhere;
+}
+.file-panel select { margin: 4px 0 0; }
+.file-panel p { margin: 6px 0; }
+.file-panel p:nth-child(2) { font-size: 13px; color: var(--muted); }
+.file-panel label, .file-panel details, .file-panel [role="status"]:not(:empty) { margin: 14px 0 0; }
+.file-panel summary { cursor: pointer; color: var(--forest); }
+.file-panel ul { padding-left: 1.5em; max-height: 10em; overflow-y: auto; }
+.file-match { display: flex; align-items: center; gap: 6px; cursor: pointer; }
+.file-match input { accent-color: var(--forest); height: 17px; width: 17px; margin: 0; }
+.file-panel .error { color: #8e4236; }
+.evidence-content h3, .evidence-number { overflow-wrap: anywhere; }
+@media (max-width: 960px) {
+  .evidence-number { font-size: 17px; }
+  .file-actions button, .open-files { min-height: 44px; }
+}

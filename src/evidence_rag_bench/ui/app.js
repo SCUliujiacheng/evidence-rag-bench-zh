@@ -132,6 +132,8 @@ const documentTitles = {
   "langchain-openai": "LangChain · OpenAI integration",
 };
 
+const fileSearch = typeof createFileSearch === "function" ? createFileSearch() : null;
+
 let requestNumber = 0;
 let pendingRequest = null;
 
@@ -165,6 +167,7 @@ function readableSource(text) {
 function setBusy(busy) {
   result.setAttribute("aria-busy", String(busy));
   submitButton.disabled = busy;
+  fileSearch?.busy(busy);
   submitButton.textContent = busy ? copy.searching : copy.search;
 }
 
@@ -185,7 +188,8 @@ function clearResult() {
   reason.hidden = true;
   latency.hidden = true;
   submittedQuestion.hidden = true;
-  resultMeta.textContent = copy.profiles[profile.value].label + " · Hybrid · top 3";
+  if (profile.value !== "local") resultMeta.textContent = copy.profiles[profile.value].label + " · Hybrid · top 3";
+  fileSearch?.clearPage();
 }
 
 function syncExampleSelection() {
@@ -195,6 +199,7 @@ function syncExampleSelection() {
 }
 
 function showProfile() {
+  if (fileSearch?.update()) return;
   clearResult();
   questionInput.value = "";
   questionInput.placeholder = sampleQuestions[profile.value][0];
@@ -311,6 +316,10 @@ form.addEventListener("submit", async (event) => {
     return;
   }
   const selectedProfile = profile.value;
+  if (selectedProfile === "local") {
+    fileSearch.ask(question);
+    return;
+  }
   const activeRequest = requestNumber;
   const controller = new AbortController();
   pendingRequest = controller;

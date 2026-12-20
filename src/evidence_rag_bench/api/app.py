@@ -191,4 +191,12 @@ def create_app(
     def favicon() -> FileResponse:
         return FileResponse(ui_dir / "favicon.svg", media_type="image/svg+xml")
 
+    @app.get("/my-files.js", include_in_schema=False)
+    def file_search() -> FileResponse:
+        return FileResponse(ui_dir / "my-files.js", media_type="application/javascript")
+
+    @app.get("/local-worker.js", include_in_schema=False)
+    def local_worker() -> FileResponse:
+        return FileResponse(ui_dir / "local-worker.js", media_type="application/javascript")
+
     return app

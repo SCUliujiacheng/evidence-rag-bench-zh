@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import math
 import subprocess
 from datetime import UTC, datetime
 from pathlib import Path
@@ -20,6 +21,7 @@ from evidence_rag_bench.evaluation.cases import (
 )
 from evidence_rag_bench.evaluation.grounding_metrics import abstention_metrics
 from evidence_rag_bench.evaluation.metrics import retrieval_metrics
+from evidence_rag_bench.evaluation.output import write_report
 from evidence_rag_bench.grounding.calibration import ScoredCase, select_threshold
 from evidence_rag_bench.grounding.service import AskResult, answer_question
 from evidence_rag_bench.models import Chunk, DocumentRecord
@@ -40,7 +42,7 @@ SEMANTIC_RERANK_MODEL = "cross-encoder/ms-marco-MiniLM-L6-v2"
 class CaseResult(BaseModel):
     """One retrieval trace included in a benchmark report."""
 
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
 
     case_id: str
     retrieved_chunk_ids: list[str]
@@ -49,7 +51,7 @@ class CaseResult(BaseModel):
 class BenchmarkReport(BaseModel):
     """A serializable aggregate result for one retrieval run."""
 
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
 
     metrics: dict[str, float]
     case_results: list[CaseResult]
@@ -59,7 +61,7 @@ class BenchmarkReport(BaseModel):
 class GroundedCaseResult(BaseModel):
     """One answer-or-abstain trace for end-to-end evaluation."""
 
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
 
     case_id: str
     status: str
@@ -71,7 +73,7 @@ class GroundedCaseResult(BaseModel):
 class GroundedBenchmarkReport(BaseModel):
     """Aggregate end-to-end grounding behavior for a fixed case set."""
 
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
 
     metrics: dict[str, float]
     case_results: list[GroundedCaseResult]
@@ -275,6 +277,7 @@ def run_split(
     *,
     artifacts_dir: Path | None = None,
     build_revision: str | None = None,
+    output: Path | None = None,
 ) -> tuple[BenchmarkReport, Path]:
     """Build a local BM25 index, evaluate one split, and persist the report."""
 
@@ -331,13 +334,13 @@ def run_split(
         },
     )
     report_dir = settings.artifacts_dir / "reports"
-    report_dir.mkdir(parents=True, exist_ok=True)
     corpus_label = (
         profile.profile_id if profile else Path(selected_manifest).stem.replace("_manifest", "")
     )
     report_path = report_dir / f"{corpus_label}-{retriever_name}-{split}.json"
-    report_path.write_text(report.model_dump_json(indent=2), encoding="utf-8")
-    return report, report_path
+    return report, write_report(
+        output or report_path, report.model_dump_json(indent=2), replace=output is None
+    )
 
 
 def run_grounded_split(
@@ -350,9 +353,13 @@ def run_grounded_split(
     threshold: float | None = None,
     calibration_case_filename: str | None = None,
     profile_id: str | None = DEFAULT_PROFILE_ID,
+    *,
+    output: Path | None = None,
 ) -> tuple[GroundedBenchmarkReport, Path]:
     """Run end-to-end answer/abstain evaluation and persist a JSON report."""
 
+    if threshold is not None and not math.isfinite(threshold):
+        raise ValueError("threshold must be finite")
     settings = get_settings(project_root)
     profile = get_profile(profile_id) if profile_id else None
     if profile is not None:
@@ -433,13 +440,13 @@ def run_grounded_split(
         },
     )
     report_dir = settings.artifacts_dir / "reports"
-    report_dir.mkdir(parents=True, exist_ok=True)
     corpus_label = (
         profile.profile_id if profile else Path(selected_manifest).stem.replace("_manifest", "")
     )
     report_path = report_dir / f"{corpus_label}-{retriever_name}-{split}-grounded.json"
-    report_path.write_text(report.model_dump_json(indent=2), encoding="utf-8")
-    return report, report_path
+    return report, write_report(
+        output or report_path, report.model_dump_json(indent=2), replace=output is None
+    )
 
 
 def main() -> None:
@@ -466,29 +473,35 @@ def main() -> None:
         help="显式指定证据化拒答阈值；优先于校准结果",
     )
     parser.add_argument("--mode", choices=("retrieval", "grounded"), default="retrieval")
+    parser.add_argument(
+        "--output", type=Path, help="Save to a new JSON file without overwriting existing results"
+    )
     arguments = parser.parse_args()
-    if arguments.mode == "grounded":
-        _, report_path = run_grounded_split(
-            Path.cwd(),
-            arguments.split,
-            arguments.k,
-            retriever_name=arguments.retriever,
-            manifest_filename=arguments.manifest,
-            case_filename=arguments.cases,
-            threshold=arguments.threshold,
-            calibration_case_filename=arguments.calibration_cases,
-            profile_id=arguments.profile,
-        )
-    else:
-        _, report_path = run_split(
-            Path.cwd(),
-            arguments.split,
-            arguments.k,
-            retriever_name=arguments.retriever,
-            manifest_filename=arguments.manifest,
-            case_filename=arguments.cases,
-            profile_id=arguments.profile,
-        )
+    if arguments.mode == "retrieval" and (
+        arguments.threshold is not None or arguments.calibration_cases is not None
+    ):
+        parser.error("--threshold and --calibration-cases require --mode grounded")
+    common = {
+        "retriever_name": arguments.retriever,
+        "manifest_filename": arguments.manifest,
+        "case_filename": arguments.cases,
+        "profile_id": arguments.profile,
+        "output": arguments.output,
+    }
+    try:
+        if arguments.mode == "grounded":
+            _, report_path = run_grounded_split(
+                Path.cwd(),
+                arguments.split,
+                arguments.k,
+                threshold=arguments.threshold,
+                calibration_case_filename=arguments.calibration_cases,
+                **common,
+            )
+        else:
+            _, report_path = run_split(Path.cwd(), arguments.split, arguments.k, **common)
+    except (ValueError, OSError) as exc:
+        parser.error(str(exc))
     print(json.dumps({"report_path": str(report_path)}))
 
 
