@@ -57,7 +57,7 @@ test("file set replacement is all-or-nothing", async () => {
     [[input("a.txt", " ")], "invalid"],
     [[input("a.txt", "\x00")], "invalid"],
     [[input("a.tsv", new Uint8Array([255]))], "encoding"],
-    [[{ size: 4194305 }], "size"],
+    [[{ size: 8388609 }], "size"],
     [Array(101).fill(a), "size"],
     [[input("x.log", "a\n".repeat(50001))], "largeIndex"],
   ]) {
@@ -115,7 +115,7 @@ test("complete IDs are required together, even across clipped windows", async ()
 const librarySource = readFileSync(new URL("../src/evidence_rag_bench/ui/my-files.js", import.meta.url), "utf8");
 const {packLibrary, unpackLibrary, libraryChecksum} = runInNewContext(
   librarySource + "\n({packLibrary, unpackLibrary, libraryChecksum})",
-  { crypto: webcrypto, File, TextEncoder, atob, btoa }
+  { crypto: webcrypto, File, Blob, TextEncoder, atob, btoa }
 );
 
 test("portable library restores exact bytes, mixed alphabets, encoding, query and mode", async () => {
@@ -150,4 +150,91 @@ test("reject truncated, tampered, oversized and malformed libraries", async () =
     await assert.rejects(unpackLibrary(new Blob([body])), /library/);
   }
   await assert.rejects(packLibrary([input("report.csv","a"), input("REPORT.csv","b")], "UTF-8", "", false), /duplicate/);
+});
+
+test("full identifier positions ignore earlier prefixes and use original Unicode offsets", async () => {
+  const send = worker();
+  const prefix = "İ🦆订单ORD-72710 之后新编号";
+  const text = prefix + "ORD-7271可供复核";
+  await send(load([input("订单.md", text)]));
+  const start = Array.from(prefix).length + 1;
+  for (const [q, kind] of [["ord-7271","phrase"], ["order ORD-7271","identifier"]]) {
+    const { rows } = await send(query(q));
+    assert.deepEqual(rows[0].hit, {start, end:start + 7, kind});
+    assert.equal(rows[0].endColumn, Array.from(text).length);
+  }
+  const result = await send(query("核对复核流程"));
+  assert.equal(result.rows[0].hit.kind, "term");
+  const {start: a, end:b} = result.rows[0].hit;
+  assert.equal(Array.from(text).slice(a-1,b).join(""), "复核");
+  await send(load([input("orders.txt", "prereview 🎯 review before dispatch")]));
+  const { rows } = await send(query("review pending"));
+  assert.deepEqual(rows[0].hit, { start:13, end:18, kind:"term" });
+});
+
+test("context is bounded and never leaks across files or duplicates overlapping windows", async () => {
+  const send = worker();
+  const body = "🦆".repeat(1100) + "MATCH" + "🐝".repeat(1650);
+  const files = [input("one.csv", "private"),input("two.csv", "first\n\n" + body + "\n\nlast"),input("three.csv", "private")];
+  await send(load(files));
+  const hit = (await send(query("MATCH",true))).rows[0];
+  assert.equal(hit.line,3);
+  assert.equal(hit.hit.start,1101);
+  assert.equal(hit.previous.endColumn + 1, hit.column);
+  assert.equal(hit.next.column, hit.endColumn + 1);
+  for (const neighbor of [hit.previous,hit.next]) {
+    assert.equal(neighbor.line,3);
+    assert.equal(Array.from(neighbor.text).length,320);
+    assert.equal(neighbor.text,Array.from(body).slice(neighbor.column - 1,neighbor.endColumn).join(""));
+  }
+  const first = (await send(query("first"))).rows[0];
+  assert.equal(first.previous,null);
+  assert.equal(first.next.line,3);
+  const last = (await send(query("last"))).rows[0];
+  assert.equal(last.next,null);
+  assert.equal(last.previous.endColumn,Array.from(body).length);
+  const docs = new Map([["合同.docx",{unit:"paragraph", parts:["甲方", "", "签署日期", "乙方"]}]]);
+  await send({...load([input("合同.docx", "x")]), documents:docs});
+  const [item] = (await send(query("签署日期"))).rows;
+  assert.equal(item.line,3);
+  assert.equal(item.previous.line,1);
+  assert.equal(item.previous.unit,"paragraph");
+  assert.equal(item.next.line,4);
+});
+
+test("packed term counts preserve BM25 scores, including high repeated term counts", async () => {
+  const send = worker();
+  const file = input("test.txt", "same same other\nsame\nother");
+  await send(load([file]));
+  const { rows } = await send(query("same"));
+  assert.equal(rows.length,2);
+  for (const row of rows) {
+    const tf=row.line===1?2:1;
+    const length=row.line===1?3:1;
+    const expected=Math.log(4/2.5) * tf * 2.5 / (tf + 1.5*(0.25+0.75*length/(5/3)));
+    assert.ok(Math.abs(row.score-expected)<1e-12);
+  }
+  await send(load([input("repeat.log", "测".repeat(768))]));
+  const [result]=(await send(query("测测"))).rows;
+  assert.ok(Math.abs(result.score-Math.log(2/1.5)*767*2.5/(767+1.5))<1e-12);
+});
+
+test("large libraries use a bounded binary manifest with verified per-file bytes", async () => {
+  const files=[input("大.pdf",new Uint8Array(5*1024*1024)),input("note.txt","细节")];
+  const packed=await packLibrary(files,"UTF-8","细节",false);
+  assert.ok(packed instanceof Blob && packed.size < files[0].size+1024);
+  const saved=await unpackLibrary(packed);
+  assert.equal(saved.files[0].name,"大.pdf");
+  assert.equal(saved.files[0].size,files[0].size);
+  assert.equal(await saved.files[1].text(),"细节");
+  for(const bad of [packed.slice(0,-1),new Blob([packed,"extra"]),new Blob([packed.slice(0,-1),"!"]),
+    new Blob(["EVLIB02\n",new Uint8Array([255,255,255,255])]),
+    new Blob([packed.slice(0,17),"x",packed.slice(18)])]) {
+    await assert.rejects(unpackLibrary(bad), /library/);
+  }
+  for (const invalid of [[{name:"big.pdf",size:24*1024*1024+1}],
+    [{name:"a.pdf",size:20*1024*1024},{name:"b.pdf",size:13*1024*1024}],
+    [{name:"big.txt",size:8*1024*1024+1}]]) {
+    await assert.rejects(packLibrary(invalid,"UTF-8","",false), /size/);
+  }
 });

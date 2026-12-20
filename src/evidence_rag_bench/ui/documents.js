@@ -124,7 +124,7 @@ async function readPdf(file, signal) {
           for (const item of value.items) {
             if (typeof item.str !== "string") continue;
             length += item.str.length + 1;
-            check(length <= maxText, "largeIndex");
+            check(length <= maxText, "officeText");
             text += item.str + (item.hasEOL ? "\n" : "");
           }
         }
@@ -142,8 +142,8 @@ async function readPdf(file, signal) {
   }
 }
 
-export async function extractDocuments(files, signal) {
-  check(files.length <= 100 && files.reduce((n, f) => n + f.size, 0) <= 4 * 1024 * 1024, "size");
+export async function extractDocuments(files, signal, cached = new Map()) {
+  check(files.length <= 100 && files.reduce((n, f) => n + f.size, 0) <= 32 * 1024 * 1024, "size");
   const ready = await fetch("/readers/ready", { signal, cache: "no-store" });
   check(ready.ok && (await ready.json()).installed, "setup");
   const documents = new Map();
@@ -153,12 +153,12 @@ export async function extractDocuments(files, signal) {
     const pdf = /\.pdf$/i.test(file.name);
     signal.throwIfAborted();
     try {
-      const parts = await (pdf ? readPdf : readWord)(file, signal);
+      const parts = cached.get(file)?.parts ?? await (pdf ? readPdf : readWord)(file, signal);
       total += parts.reduce((n, part) => n + part.length + 1, 0);
-      check(total <= maxText, "largeIndex");
+      check(total <= 2 * maxText, "officeText");
       documents.set(file.name, { parts, unit: pdf ? "page" : "paragraph" });
     } catch (error) {
-      const code = ["complex", "largeIndex"].includes(error.message) ? error.message : (pdf ? "pdf" : "docx");
+      const code = ["complex", "largeIndex", "officeText"].includes(error.message) ? error.message : (pdf ? "pdf" : "docx");
       throw Object.assign(new Error(code), { file: file.name });
     }
   }

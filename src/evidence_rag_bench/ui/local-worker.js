@@ -2,15 +2,21 @@
 "use strict";
 const fileTypes = /\.(txt|md|markdown|log|csv|tsv|jsonl|ndjson)$/i;
 const maxFiles = 100;
-const maxBytes = 4 * 1024 * 1024;
+const maxBytes = 32 * 1024 * 1024;
+const maxFileBytes = 24 * 1024 * 1024;
+const maxPlainBytes = 8 * 1024 * 1024;
 const maxPassages = 50000;
-const maxEntries = 750000;
+const maxEntries = 2000000;
+// Older libraries allowed 750,000 term/window pairs, including all-unique input.
+const maxTerms = 750000;
 const maxQuery = 256;
 const windowSize = 768;
 
+const segments = /\p{Script=Han}+|(?:(?!\p{Script=Han})[\p{L}\p{N}])+/gu;
+
 function tokens(text) {
   const terms = [];
-  for (const segment of text.toLowerCase().match(/\p{Script=Han}+|(?:(?!\p{Script=Han})[\p{L}\p{N}])+/gu) || []) {
+  for (const segment of text.toLowerCase().match(segments) || []) {
     if (/^\p{Script=Han}/u.test(segment)) {
       const characters = Array.from(segment);
       for (let i = 1; i < characters.length; i++) terms.push(characters[i - 1] + characters[i]);
@@ -32,25 +38,51 @@ function fail(code, file) {
   throw Object.assign(new Error(code), { code, file });
 }
 
+// Keep one vocabulary per worker instead of retaining a Map for each window.
+// Ten bits hold a local frequency (at most 768 characters in a window).
+function addTerms(index, text, file) {
+  const terms = tokens(text);
+  const frequencies = new Map();
+  for (const term of terms) frequencies.set(term, (frequencies.get(term) || 0) + 1);
+  const start = index.entries;
+  if (start + frequencies.size > maxEntries) fail("largeIndex", file);
+  for (const [term, count] of frequencies) {
+    let id = index.vocab.get(term);
+    if (id === undefined) {
+      id = index.vocab.size;
+      if (id >= maxTerms) fail("largeIndex", file);
+      index.vocab.set(term, id);
+    }
+    index.df[id]++;
+    index.bag[index.entries++] = (id << 10) | count;
+  }
+  index.totalLength += terms.length;
+  return { start, end: index.entries, length: terms.length };
+}
+
 function indexLine(index, file, line, source, unit="line") {
   if (!source.trim()) return;
-  // Keep the full phrase searchable even across windows and surrogate pairs.
-  const chars = Array.from(source);
-  for (let start = 0; start < chars.length; start += windowSize - maxQuery) {
-    const text = chars.slice(start, start + windowSize).join("");
-    const frequency = new Map();
-    const terms = tokens(text);
-    for (const term of terms) frequency.set(term, (frequency.get(term) || 0) + 1);
-    index.entries += frequency.size;
-    if (index.passages.length >= maxPassages || index.entries > maxEntries) fail("largeIndex", file);
-    for (const term of frequency.keys()) index.df.set(term, (index.df.get(term) || 0) + 1);
-    index.totalLength += terms.length;
-    // Keep a little context to distinguish a whole ID from a clipped prefix
-    // at either edge of this overlapping window.
-    const before = chars.slice(Math.max(0, start - 2), start).join("");
-    const after = chars.slice(start + windowSize, start + windowSize + 2).join("");
-    index.passages.push({ file, unit, line, column: start + 1, text, frequency, length: terms.length, before, after });
-    if (start + windowSize >= chars.length) break;
+  // Walk code points in bounded windows. Array.from(wholeLine) can otherwise
+  // allocate millions of strings for a single-line JSON or log file.
+  let start = 0;
+  let column = 1;
+  while (start < source.length) {
+    if (index.passages.length >= maxPassages) fail("largeIndex", file);
+    let end = start;
+    let next = start;
+    let size = 0;
+    while (size < windowSize && end < source.length) {
+      end += source.codePointAt(end) > 0xffff ? 2 : 1;
+      if (++size === windowSize - maxQuery) next = end;
+    }
+    const text = source.slice(start, end);
+    const bag = addTerms(index, text, file);
+    const before = source.slice(Math.max(0, start - 2), start);
+    const after = source.slice(end, end + 2);
+    index.passages.push({ file, unit, line, column, text, size, ...bag, before, after });
+    if (end === source.length) break;
+    start = next;
+    column += windowSize - maxQuery;
   }
 }
 
@@ -58,7 +90,12 @@ async function buildIndex(files, encoding, documents = new Map()) {
   if (!files.length || files.length > maxFiles || files.reduce((n, f) => n + f.size, 0) > maxBytes) {
     fail("size");
   }
-  const index = { files: [], encoding, passages: [], df: new Map(), totalLength: 0, entries: 0 };
+  if (files.some((f) => f.size > maxFileBytes)
+    || files.reduce((n, f) => n + (documents.has(f.name) ? 0 : f.size), 0) > maxPlainBytes) fail("size");
+  const index = {
+    files: [], encoding, passages: [], vocab: new Map(), df: new Uint32Array(maxTerms),
+    bag: new Uint32Array(maxEntries), totalLength: 0, entries: 0,
+  };
   for (const file of files) {
     const document = documents.get(file.name);
     if (!document && !fileTypes.test(file.name)) fail("format", file.name);
@@ -97,6 +134,17 @@ async function buildIndex(files, encoding, documents = new Map()) {
   return index;
 }
 
+// A clipped window or a longer order number cannot supply a whole ID.
+// Keep the position of the valid occurrence, even after a similar prefix.
+function findText(item, lower, needle, guardStart, guardEnd) {
+  for (let at = lower.indexOf(needle); at >= 0; at = lower.indexOf(needle, at + 1)) {
+    if (guardStart && /[a-z0-9][_-]?$/i.test((item.before + lower.slice(0, at)).slice(-2))) continue;
+    if (guardEnd && /^[_-]?[a-z0-9]/i.test((lower.slice(at + needle.length) + item.after).slice(0, 2))) continue;
+    return at;
+  }
+  return -1;
+}
+
 function search(index, query, literal) {
   query = query.trim();
   if (!query || Array.from(query).length > maxQuery || /[\r\n]/.test(query)) fail("query");
@@ -104,38 +152,115 @@ function search(index, query, literal) {
   const phraseOnly = literal || !terms.length;
   const lowerQuery = query.toLowerCase();
   const requiredIds = phraseOnly ? [] : identifiers(query);
+  const guardStart = requiredIds.some((id) => lowerQuery.startsWith(id));
+  const guardEnd = requiredIds.some((id) => lowerQuery.endsWith(id));
   const count = index.passages.length;
   const average = index.totalLength / count || 1;
-  const weights = terms.map((term) => [term, Math.log((count + 1) / ((index.df.get(term) || 0) + 0.5))]);
+  const weights = new Float64Array(index.vocab.size);
+  for (const term of terms) {
+    const id = index.vocab.get(term);
+    if (id !== undefined) weights[id] = Math.log((count + 1) / (index.df[id] + 0.5));
+  }
   const matches = [];
-  for (const item of index.passages) {
-    const { file, unit, line, column, text, frequency, length } = item;
-    const lower = text.toLowerCase();
-    if (requiredIds.length) {
-      if (requiredIds.some((id) => !lower.includes(id))) continue;
-      const available = identifiers(item.before + text + item.after);
-      if (requiredIds.some((id) => !available.includes(id))) continue;
-    }
-    const exact = lower.includes(lowerQuery);
+  for (let pos = 0; pos < count; pos++) {
+    const item = index.passages[pos];
+    const lower = item.text.toLowerCase();
+    if (requiredIds.some((id) => findText(item, lower, id, true, true) < 0)) continue;
+    const at = findText(item, lower, lowerQuery, guardStart, guardEnd);
+    const exact = at >= 0;
     if (phraseOnly && !exact) continue;
     let score = 0;
     if (!phraseOnly) {
-      for (const [term, weight] of weights) {
-        const tf = frequency.get(term);
-        if (tf) score += weight * tf * 2.5 / (tf + 1.5 * (0.25 + 0.75 * length / average));
+      const factor = 1.5 * (0.25 + 0.75 * item.length / average);
+      for (let i = item.start; i < item.end; i++) {
+        const entry = index.bag[i];
+        const weight = weights[entry >>> 10];
+        const tf = entry & 1023;
+        if (weight) score += weight * tf * 2.5 / (tf + factor);
       }
       if (!score) continue;
     }
     // Multiple overlapping windows of one line should not crowd out other sources.
     const previous = matches.at(-1);
-    if (previous && previous.file === file && previous.line === line) {
+    if (previous && index.passages[previous.pos].file === item.file && index.passages[previous.pos].line === item.line) {
       if (previous.exact > exact || (previous.exact === exact && previous.score >= score)) continue;
       matches.pop();
     }
-    matches.push({ file, unit, line, column, text, exact, score });
+    matches.push({ pos, at, exact, score });
   }
   matches.sort((a, b) => Number(b.exact) - Number(a.exact) || b.score - a.score);
   return { matches, requiredIds, mode: phraseOnly ? "literal" : "bm25", query };
+}
+
+// A partial BM25 result can match only one term. Mark that actual term,
+// not a shorter substring of another word.
+function firstTerm(lower, query) {
+  const wanted = new Set(tokens(query));
+  for (const part of lower.matchAll(segments)) {
+    const word = part[0];
+    if (wanted.has(word)) return { at: part.index, needle: word, kind: "term" };
+    if (!/^\p{Script=Han}/u.test(word)) continue;
+    const chars = Array.from(word);
+    let at = part.index;
+    for (let i = 1; i < chars.length; i++) {
+      const needle = chars[i - 1] + chars[i];
+      if (wanted.has(needle)) return { at, needle, kind: "term" };
+      at += chars[i - 1].length;
+    }
+  }
+  return null;
+}
+
+// Positions in the lowercased string may not line up with the original text.
+// Report only complete original code points. All citation ranges are inclusive.
+function location(item, match, query, ids) {
+  const lower = item.text.toLowerCase();
+  const anchor = match.exact ? { at: match.at, needle: query.toLowerCase(), kind: "phrase" }
+    : ids.length ? { at: findText(item, lower, ids[0], true, true), needle: ids[0], kind: "identifier" }
+    : firstTerm(lower, query);
+  if (!anchor) return null;
+  const { at, needle, kind } = anchor;
+  let offset = 0;
+  let column = item.column;
+  let start;
+  for (const char of item.text) {
+    if (offset === at) start = column;
+    offset += char.toLowerCase().length;
+    if (offset === at + needle.length && start !== undefined) {
+      return { start, end: column, kind };
+    }
+    if (offset > at + needle.length) break;
+    column++;
+  }
+  return null;
+}
+
+function neighbor(index, pos, delta) {
+  const current = index.passages[pos];
+  const other = index.passages[pos + delta];
+  if (!other || other.file !== current.file) return null;
+  const same = other.line === current.line;
+  const limit = 320;
+  const left = same && delta > 0 ? current.column + current.size - other.column : 0;
+  const right = same && delta < 0 ? current.column - other.column : other.size;
+  const from = delta < 0 ? Math.max(left, right - limit) : left;
+  const to = Math.min(right, from + limit);
+  if (to <= from) return null;
+  return {
+    line: other.line, unit: other.unit, column: other.column + from, endColumn: other.column + to - 1,
+    text: Array.from(other.text).slice(from, to).join(""),
+  };
+}
+
+function resultRow(index, match, query, ids) {
+  const { pos, score, exact } = match;
+  const item = index.passages[pos];
+  const { file, unit, line, column, text, size } = item;
+  return {
+    file, unit, line, column, endColumn: column + size - 1, text, exact, score,
+    hit: location(item, match, query, ids),
+    previous: neighbor(index, pos, -1), next: neighbor(index, pos, 1),
+  };
 }
 
 let index;
@@ -152,7 +277,7 @@ self.onmessage = async ({ data }) => {
     if (type === "search") result = search(index, data.query, data.literal);
     const { matches, query, mode, requiredIds } = result;
     self.postMessage({
-      type, id, query, mode, requiredIds, offset, total: matches.length, rows: matches.slice(offset, offset + 10),
+      type, id, query, mode, requiredIds, offset, total: matches.length, rows: matches.slice(offset, offset + 10).map((match) => resultRow(index, match, query, requiredIds)),
     });
   } catch (error) {
     self.postMessage({ type, id, error: error.code || "failed", file: error.file });

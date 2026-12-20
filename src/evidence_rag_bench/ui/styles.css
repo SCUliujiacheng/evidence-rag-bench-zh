@@ -188,3 +188,15 @@ code, pre { font-family: "SFMono-Regular", Consolas, "Liberation Mono", monospac
   .evidence-number { font-size: 17px; }
   .file-actions button, .open-files { min-height: 44px; }
 }
+
+.citation-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 16px; margin-top: 12px; }
+.citation-tools button {
+  min-height: 36px; padding: 4px 0; background: none; border: none;
+  cursor: pointer; color: var(--forest); font-size: 14px; font-weight: 600;
+}
+.citation-tools button:hover { text-decoration: underline; }
+.citation-tools span { font-size: 13px; color: var(--muted); }
+.context-row { margin: 12px 0; border-left: 3px solid #bfd3c8; padding: 3px 12px; background: #f5f8f7; }
+.context-row .passage { margin: 4px 0; font-size: 14px; }
+.evidence-content textarea[readonly] { width: 100%; margin-top: 8px; font-size: 14px; }
+@media (max-width: 700px) { .citation-tools button { min-height: 44px; } }
