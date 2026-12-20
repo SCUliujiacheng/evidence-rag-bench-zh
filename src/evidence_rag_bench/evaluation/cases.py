@@ -1,5 +1,7 @@
 """Load version-controlled evaluation cases."""
 
+import hashlib
+import json
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Literal
@@ -58,6 +60,14 @@ def load_cases(path: Path) -> list[EvaluationCase]:
         raise ValueError("evaluation file contains no cases")
     validate_case_protocol(cases)
     return cases
+
+
+def cases_sha256(cases: Iterable[EvaluationCase]) -> str:
+    """Fingerprint labels and questions independently of line endings and case order."""
+
+    records = [case.model_dump() for case in sorted(cases, key=lambda case: case.case_id)]
+    canonical = json.dumps(records, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 def cases_with_gold(cases: Iterable[EvaluationCase]) -> list[EvaluationCase]:

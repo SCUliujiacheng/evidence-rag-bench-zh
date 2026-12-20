@@ -12,7 +12,12 @@ from pydantic import BaseModel, ConfigDict
 from evidence_rag_bench.config import get_settings
 from evidence_rag_bench.corpus.chunking import chunk_document, indexed_document_bytes
 from evidence_rag_bench.corpus.manifest import load_manifest, validate_manifest
-from evidence_rag_bench.evaluation.cases import EvaluationCase, load_cases, validate_case_protocol
+from evidence_rag_bench.evaluation.cases import (
+    EvaluationCase,
+    cases_sha256,
+    load_cases,
+    validate_case_protocol,
+)
 from evidence_rag_bench.evaluation.grounding_metrics import abstention_metrics
 from evidence_rag_bench.evaluation.metrics import retrieval_metrics
 from evidence_rag_bench.grounding.calibration import ScoredCase, select_threshold
@@ -312,6 +317,7 @@ def run_split(
             "retriever": retriever_name,
             "manifest_filename": selected_manifest,
             "case_filename": cases_path.name,
+            "cases_sha256": cases_sha256(cases),
             **_profile_metadata(profile),
             **_indexed_corpus_metadata(records, settings.project_root),
             **(
@@ -380,7 +386,9 @@ def run_grounded_split(
         raise ValueError(f"no {split} cases found")
     retriever = build_retriever(retriever_name, chunks, profile_id=profile_id)
     calibration_path = settings.eval_dir / selected_calibration if selected_calibration else None
+    threshold_source = "explicit_or_default"
     if threshold is None and calibration_path is not None:
+        threshold_source = calibration_path.name
         calibration_cases = [case for case in load_cases(calibration_path) if case.split == "dev"]
         if not calibration_cases:
             raise ValueError("no dev cases available for threshold calibration")
@@ -408,11 +416,10 @@ def run_grounded_split(
             "retriever": retriever_name,
             "manifest_filename": selected_manifest,
             "case_filename": cases_path.name,
+            "cases_sha256": cases_sha256(cases),
             "top_k": str(top_k),
             "abstention_threshold": str(effective_threshold),
-            "threshold_source": calibration_path.name
-            if calibration_path
-            else "explicit_or_default",
+            "threshold_source": threshold_source,
             **_profile_metadata(profile),
             **_indexed_corpus_metadata(records, settings.project_root),
             **(

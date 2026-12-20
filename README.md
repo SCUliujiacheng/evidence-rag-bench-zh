@@ -69,6 +69,23 @@ API 文档位于 `http://127.0.0.1:8000/docs`。一次中文查询的请求体�
 
 发送到 `POST /v1/ask`。返回的 `answer` 是排名第一的原文摘录，`status=answer` 表示通过相关性阈值和引用 ID 检查。引用 ID 有效不代表原文已经支持问题中的每个结论。
 
+## 定位逐题变化
+
+在仓库根目录依次运行以下命令。要比较拒答和引用，可在前两条命令末尾加 `--mode grounded`，对比时改用对应的 `-grounded.json` 文件。
+
+```text
+uv run python -m evidence_rag_bench.evaluation.runner --profile zh-v1 --split test --retriever bm25 --k 3
+uv run python -m evidence_rag_bench.evaluation.runner --profile zh-v1 --split test --retriever hybrid --k 3
+uv run python -m evidence_rag_bench.evaluation.compare artifacts/reports/zh-v1-bm25-test.json artifacts/reports/zh-v1-hybrid-test.json --output artifacts/reports/ranking-diff.json
+```
+
+终端列出变化的题号及指标差值（候选减基线）。可选的 JSON 保存每道题的题干、标准证据、两次记录和得分。本仓库中文测试集中，从 BM25 换成 Hybrid 后，`zh-test-002` 的 Recall@3 从 0.5 升到 1，另外 5 道有标注的题得分持平。再看拒答，`zh-test-009` 的错误回答得到纠正，`zh-test-001` 却从正确引用变成了误拒。
+
+- 检索逐题比较 Recall、首条命中倒数排名和 nDCG。无标准证据的题计入 `unscored`。排序不同但得分相同计入 `unchanged`。
+- 拒答模式检查是否正确选择回答或拒答、引用命中标准证据的数量，并分别统计未命中标准证据和未出现在检索结果中的引用。后两项越低越好，耗时不影响判定。
+- 一题有升有降计入 `mixed`。在命令末尾加 `--fail-on-regression`，任一题出现 `mixed` 或 `regressed` 就返回退出码 1。输入不兼容或输出文件已存在时返回 2。每次导出请选择新文件名。
+- 两份报告须使用相同的语料、配置、数据划分、检索深度、分块方式、分词方式和题集。旧报告缺少题目与标注指纹 `cases_sha256`，需要重新生成。同一检索器换参数重跑前请另存基线报告，评测程序会复用原文件名。
+
 ## 几个取舍
 
 - **保留词法基线。** 三种检索器使用相同片段，差异容易检查。Hybrid 合并两路排序，并保留 TF-IDF 分数供拒答使用；RRF 的名次分数本身不当作置信度。
