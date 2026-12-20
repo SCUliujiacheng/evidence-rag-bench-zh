@@ -173,7 +173,13 @@ code, pre { font-family: "SFMono-Regular", Consolas, "Liberation Mono", monospac
 .file-panel p:nth-child(2) { font-size: 13px; color: var(--muted); }
 .file-panel label, .file-panel details, .file-panel [role="status"]:not(:empty) { margin: 14px 0 0; }
 .file-panel summary { cursor: pointer; color: var(--forest); }
-.file-panel ul { padding-left: 1.5em; max-height: 10em; overflow-y: auto; }
+.file-panel ul { list-style: none; padding: 0 6px 0 0; max-height: 18em; overflow-y: auto; }
+.file-panel li { padding: 8px 0; border-bottom: 1px solid var(--line); }
+.file-panel li .file-actions { margin-top: 6px; }
+.file-panel li button { padding: 5px 10px; font-size: 13px; }
+.file-panel .add-files { background: var(--forest); color: #fff; }
+.file-panel .add-files:enabled:hover { background: #183a33; }
+#reason { overflow-wrap: anywhere; }
 .file-match { display: flex; align-items: center; gap: 6px; cursor: pointer; }
 .file-match input { accent-color: var(--forest); height: 17px; width: 17px; margin: 0; }
 .file-panel .error { color: #8e4236; }

@@ -71,15 +71,15 @@ test("file set replacement is all-or-nothing", async () => {
 
 test("exact phrases rank first and pagination is stable", async () => {
   const send = worker();
-  await send(load([input("daily.jsonl", "item abc 123\n".repeat(20) + "item abc-123")]));
-  const first = await send(query("abc-123"));
+  await send(load([input("daily.jsonl", "item abc xyz\n".repeat(20) + "item abc-xyz")]));
+  const first = await send(query("abc-xyz"));
   assert.equal(first.total, 21);
   assert.equal(first.rows[0].line, 21);
   assert.equal(first.rows.length, 10);
   const last = await send({ type: "page", offset: 20 });
   assert.equal(last.rows.length, 1);
   assert.equal(last.rows[0].line, 20);
-  assert.equal((await send(query("abc-123", true))).total, 1);
+  assert.equal((await send(query("abc-xyz", true))).total, 1);
 });
 
 test("Word and PDF hits preserve their own source units, offsets and file hashes", async () => {
@@ -96,4 +96,58 @@ test("Word and PDF hits preserve their own source units, offsets and file hashes
   assert.deepEqual(rows.map(({unit,line})=>[unit,line]),[["paragraph",3],["page",2],["line",1]]);
   assert.equal((await send(query("发票"))).rows[0].file,"notes.docx");
   assert.equal((await send(query("invoice"))).rows[0].file,"report.pdf");
+});
+
+test("complete IDs are required together, even across clipped windows", async () => {
+  const send = worker();
+  const lines = ["客户REV-8032下单", "REV-80320", "REV-8032-X", "REV 8032", "SKU101 rev-8032",
+    " ".repeat(760) + "REV-8032X", " ".repeat(510) + "X-REV-8032", " ".repeat(766) + "REV-8032"];
+  await send(load([input("订单.csv", lines.join("\n"))]));
+  const result = await send(query("客户的REV-8032何时下单"));
+  assert.deepEqual(result.requiredIds, ["rev-8032"]);
+  assert.deepEqual(result.rows.map((r) => r.line).sort(), [1, 5, 8]);
+  assert.equal((await send(query("客户 REV-8033"))).total, 0);
+  assert.equal((await send(query("SKU101 REV-8032"))).total, 1);
+  assert.equal((await send(query("SKU101 REV-80320"))).total, 0);
+  assert.equal((await send(query("rev-8032", true))).total, 7);
+});
+
+const librarySource = readFileSync(new URL("../src/evidence_rag_bench/ui/my-files.js", import.meta.url), "utf8");
+const {packLibrary, unpackLibrary, libraryChecksum} = runInNewContext(
+  librarySource + "\n({packLibrary, unpackLibrary, libraryChecksum})",
+  { crypto: webcrypto, File, TextEncoder, atob, btoa }
+);
+
+test("portable library restores exact bytes, mixed alphabets, encoding, query and mode", async () => {
+  const binary = new Uint8Array(40000).map((_, i) => i % 256);
+  const files = [input("订单.csv", new Uint8Array([0xd6, 0xd0, 0xce, 0xc4])), input("invoice.pdf", binary)];
+  const json = await packLibrary(files, "GB18030", "中文", true);
+  const saved = await unpackLibrary(new Blob([json]));
+  assert.equal(saved.query,"中文");
+  assert.equal(saved.literal, true);
+  assert.equal(saved.encoding, "GB18030");
+  assert.equal(saved.files[0].name, "订单.csv");
+  assert.deepEqual(new Uint8Array(await saved.files[1].arrayBuffer()), binary);
+  const send = worker();
+  await send(load([saved.files[0]], saved.encoding));
+  assert.equal((await send(query(saved.query, saved.literal))).total, 1);
+});
+
+test("reject truncated, tampered, oversized and malformed libraries", async () => {
+  const json = await packLibrary([input("源.txt", "x")], "UTF-8", "test", false);
+  for (const body of [json.slice(0,-1), json.replace("test","other"), "{}", "null"]) {
+    await assert.rejects(unpackLibrary(new Blob([body])), /library/);
+  }
+  await assert.rejects(unpackLibrary({size: 6 * 1024 * 1024 + 1}), /library/);
+  const {data} = JSON.parse(json);
+  for (const invalid of [
+    {files:[]}, {files:Array(101).fill(data.files[0])}, {files:[data.files[0], data.files[0]]},
+    {files:[{name:"../escape.txt", base64:"AA=="}]}, {files:[{name:"ok.txt", base64:"!"}]},
+    {query:"x".repeat(257)}, {query:"a\nb"}, {encoding:"fake"}, {literal:0}, {format:"unknown"},
+  ]) {
+    const changed = {...data,...invalid};
+    const body = JSON.stringify({data:changed, sha256: await libraryChecksum(changed)});
+    await assert.rejects(unpackLibrary(new Blob([body])), /library/);
+  }
+  await assert.rejects(packLibrary([input("report.csv","a"), input("REPORT.csv","b")], "UTF-8", "", false), /duplicate/);
 });

@@ -21,6 +21,13 @@ function tokens(text) {
   return terms;
 }
 
+// Keep mixed IDs whole in keyword searches. Han text often has no spaces
+// around IDs, so ASCII token boundaries are intentional.
+function identifiers(text) {
+  const words = text.toLowerCase().match(/[a-z0-9]+(?:[-_][a-z0-9]+)*/g) || [];
+  return [...new Set(words.filter((s) => /[a-z]/.test(s) && /\d/.test(s) && (/[-_]/.test(s) || /\d{3}/.test(s))))];
+}
+
 function fail(code, file) {
   throw Object.assign(new Error(code), { code, file });
 }
@@ -38,7 +45,11 @@ function indexLine(index, file, line, source, unit="line") {
     if (index.passages.length >= maxPassages || index.entries > maxEntries) fail("largeIndex", file);
     for (const term of frequency.keys()) index.df.set(term, (index.df.get(term) || 0) + 1);
     index.totalLength += terms.length;
-    index.passages.push({ file, unit, line, column: start + 1, text, frequency, length: terms.length });
+    // Keep a little context to distinguish a whole ID from a clipped prefix
+    // at either edge of this overlapping window.
+    const before = chars.slice(Math.max(0, start - 2), start).join("");
+    const after = chars.slice(start + windowSize, start + windowSize + 2).join("");
+    index.passages.push({ file, unit, line, column: start + 1, text, frequency, length: terms.length, before, after });
     if (start + windowSize >= chars.length) break;
   }
 }
@@ -92,13 +103,20 @@ function search(index, query, literal) {
   const terms = Array.from(new Set(tokens(query)));
   const phraseOnly = literal || !terms.length;
   const lowerQuery = query.toLowerCase();
+  const requiredIds = phraseOnly ? [] : identifiers(query);
   const count = index.passages.length;
   const average = index.totalLength / count || 1;
   const weights = terms.map((term) => [term, Math.log((count + 1) / ((index.df.get(term) || 0) + 0.5))]);
   const matches = [];
   for (const item of index.passages) {
     const { file, unit, line, column, text, frequency, length } = item;
-    const exact = text.toLowerCase().includes(lowerQuery);
+    const lower = text.toLowerCase();
+    if (requiredIds.length) {
+      if (requiredIds.some((id) => !lower.includes(id))) continue;
+      const available = identifiers(item.before + text + item.after);
+      if (requiredIds.some((id) => !available.includes(id))) continue;
+    }
+    const exact = lower.includes(lowerQuery);
     if (phraseOnly && !exact) continue;
     let score = 0;
     if (!phraseOnly) {
@@ -117,7 +135,7 @@ function search(index, query, literal) {
     matches.push({ file, unit, line, column, text, exact, score });
   }
   matches.sort((a, b) => Number(b.exact) - Number(a.exact) || b.score - a.score);
-  return { matches, mode: phraseOnly ? "literal" : "bm25", query };
+  return { matches, requiredIds, mode: phraseOnly ? "literal" : "bm25", query };
 }
 
 let index;
@@ -132,9 +150,9 @@ self.onmessage = async ({ data }) => {
       return;
     }
     if (type === "search") result = search(index, data.query, data.literal);
-    const { matches, query, mode } = result;
+    const { matches, query, mode, requiredIds } = result;
     self.postMessage({
-      type, id, query, mode, offset, total: matches.length, rows: matches.slice(offset, offset + 10),
+      type, id, query, mode, requiredIds, offset, total: matches.length, rows: matches.slice(offset, offset + 10),
     });
   } catch (error) {
     self.postMessage({ type, id, error: error.code || "failed", file: error.file });
