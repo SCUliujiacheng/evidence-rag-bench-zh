@@ -24,6 +24,11 @@ def run(command, **kwargs):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--prepare-only", action="store_true")
+    parser.add_argument(
+        "--reader-archives",
+        type=Path,
+        help="Include local browser readers from predownloaded npm archives",
+    )
     args = parser.parse_args()
     config = json.loads((ROOT / "distribution/app.json").read_text(encoding="utf-8"))
     slug, version = config["slug"], config["version"]
@@ -36,6 +41,10 @@ def main():
     # Keep staging under ignored build rather than the source tree root.
     resources = stage / "resources"
     importlib.import_module("distribution.prepare_android").prepare_resources(ROOT, resources)
+    if args.reader_archives:
+        importlib.import_module("distribution.prepare_readers").prepare(
+            resources / "web" / "readers", args.reader_archives
+        )
     info = {
         "slug": slug,
         "version": version,

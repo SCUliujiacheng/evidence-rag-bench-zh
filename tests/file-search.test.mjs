@@ -81,3 +81,19 @@ test("exact phrases rank first and pagination is stable", async () => {
   assert.equal(last.rows[0].line, 20);
   assert.equal((await send(query("abc-123", true))).total, 1);
 });
+
+test("Word and PDF hits preserve their own source units, offsets and file hashes", async () => {
+  const send = worker();
+  const docs = new Map([
+    ["notes.docx", { unit:"paragraph", parts:["标题", "", "发票 REV-8032"] }],
+    ["report.pdf", { unit:"page", parts:["Summary", "Approved invoice REV-8032"] }],
+  ]);
+  const files = [input("notes.docx","a"), input("report.pdf","b"), input("log.txt","log REV-8032")];
+  const result = await send({...load(files), documents: docs});
+  assert.equal(result.files[0].count,3);
+  assert.equal(result.files[0].sha256, "ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb");
+  const {rows}=await send(query("REV-8032",true));
+  assert.deepEqual(rows.map(({unit,line})=>[unit,line]),[["paragraph",3],["page",2],["line",1]]);
+  assert.equal((await send(query("发票"))).rows[0].file,"notes.docx");
+  assert.equal((await send(query("invoice"))).rows[0].file,"report.pdf");
+});

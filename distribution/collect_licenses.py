@@ -207,6 +207,32 @@ def collect_licenses(project_root, resource_dir, *, target, frontend_dir=None):
     else:
         components.append(_desktop_runtime(output))
         components.extend(_python_packages(output))
+        readers = Path(resource_dir) / "web" / "readers"
+        if readers.is_dir():
+            for name, version, files in (
+                ("@zip.js/zip.js", "2.28.0", ["zip-LICENSE"]),
+                (
+                    "pdfjs-dist",
+                    "6.5.438",
+                    [
+                        "pdf-LICENSE",
+                        "cmaps/LICENSE",
+                        "standard_fonts/LICENSE_LIBERATION",
+                        "standard_fonts/LICENSE_FOXIT",
+                    ],
+                ),
+            ):
+                components.append(
+                    {
+                        "name": name,
+                        "version": version,
+                        "source": f"https://www.npmjs.com/package/{name}/v/{version}",
+                        "license_files": [
+                            _copy(readers / filename, output, "readers/" + filename)
+                            for filename in files
+                        ],
+                    }
+                )
     components.extend(_npm_packages(project, output, frontend_dir))
     manifest = {
         "schema_version": 1,

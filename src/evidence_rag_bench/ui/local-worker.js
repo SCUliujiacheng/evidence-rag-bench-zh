@@ -25,7 +25,7 @@ function fail(code, file) {
   throw Object.assign(new Error(code), { code, file });
 }
 
-function indexLine(index, file, line, source) {
+function indexLine(index, file, line, source, unit="line") {
   if (!source.trim()) return;
   // Keep the full phrase searchable even across windows and surrogate pairs.
   const chars = Array.from(source);
@@ -38,24 +38,32 @@ function indexLine(index, file, line, source) {
     if (index.passages.length >= maxPassages || index.entries > maxEntries) fail("largeIndex", file);
     for (const term of frequency.keys()) index.df.set(term, (index.df.get(term) || 0) + 1);
     index.totalLength += terms.length;
-    index.passages.push({ file, line, column: start + 1, text, frequency, length: terms.length });
+    index.passages.push({ file, unit, line, column: start + 1, text, frequency, length: terms.length });
     if (start + windowSize >= chars.length) break;
   }
 }
 
-async function buildIndex(files, encoding) {
+async function buildIndex(files, encoding, documents = new Map()) {
   if (!files.length || files.length > maxFiles || files.reduce((n, f) => n + f.size, 0) > maxBytes) {
     fail("size");
   }
   const index = { files: [], encoding, passages: [], df: new Map(), totalLength: 0, entries: 0 };
   for (const file of files) {
-    if (!fileTypes.test(file.name)) fail("format", file.name);
+    const document = documents.get(file.name);
+    if (!document && !fileTypes.test(file.name)) fail("format", file.name);
     if (index.files.some((item) => item.name === file.name)) fail("duplicate", file.name);
     let bytes;
     try {
       bytes = await file.arrayBuffer();
     } catch {
       fail("unreadable", file.name);
+    }
+    const hash = await crypto.subtle.digest("SHA-256", bytes);
+    const sha256 = Array.from(new Uint8Array(hash), (n) => n.toString(16).padStart(2, "0")).join("");
+    if (document) {
+      document.parts.forEach((text, i) => indexLine(index, file.name, i+1, text, document.unit));
+      index.files.push({ name: file.name, sha256, bytes: bytes.byteLength, unit: document.unit, count: document.parts.length });
+      continue;
     }
     let source;
     try {
@@ -64,8 +72,6 @@ async function buildIndex(files, encoding) {
       fail("encoding", file.name);
     }
     if (!source.trim() || source.includes("\x00")) fail("invalid", file.name);
-    const hash = await crypto.subtle.digest("SHA-256", bytes);
-    const sha256 = Array.from(new Uint8Array(hash), (n) => n.toString(16).padStart(2, "0")).join("");
     let line = 1;
     // Stream physical lines rather than allocating an array of millions of empty rows.
     const breaks = /\r\n?|\n/g;
@@ -91,7 +97,7 @@ function search(index, query, literal) {
   const weights = terms.map((term) => [term, Math.log((count + 1) / ((index.df.get(term) || 0) + 0.5))]);
   const matches = [];
   for (const item of index.passages) {
-    const { file, line, column, text, frequency, length } = item;
+    const { file, unit, line, column, text, frequency, length } = item;
     const exact = text.toLowerCase().includes(lowerQuery);
     if (phraseOnly && !exact) continue;
     let score = 0;
@@ -108,7 +114,7 @@ function search(index, query, literal) {
       if (previous.exact > exact || (previous.exact === exact && previous.score >= score)) continue;
       matches.pop();
     }
-    matches.push({ file, line, column, text, exact, score });
+    matches.push({ file, unit, line, column, text, exact, score });
   }
   matches.sort((a, b) => Number(b.exact) - Number(a.exact) || b.score - a.score);
   return { matches, mode: phraseOnly ? "literal" : "bm25", query };
@@ -120,7 +126,7 @@ self.onmessage = async ({ data }) => {
   const { type, id, offset = 0 } = data;
   try {
     if (type === "import") {
-      index = await buildIndex(data.files, data.encoding);
+      index = await buildIndex(data.files, data.encoding, data.documents);
       result = null;
       self.postMessage({ type, files: index.files, encoding: index.encoding, passages: index.passages.length });
       return;

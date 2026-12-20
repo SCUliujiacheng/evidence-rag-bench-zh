@@ -102,7 +102,7 @@ def prepare_resources(project_root: Path, resource_dir: Path, *, mobile: bool = 
     web.mkdir(exist_ok=True)
     files = ["index.html", "app.js", "styles.css", "favicon.svg"]
     if not mobile:
-        files.extend(["my-files.js", "local-worker.js"])
+        files.extend(["my-files.js", "local-worker.js", "documents.js"])
     for filename in files:
         shutil.copyfile(
             project_root / "src" / "evidence_rag_bench" / "ui" / filename, web / filename

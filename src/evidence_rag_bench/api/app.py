@@ -1,5 +1,6 @@
 """FastAPI application exposing auditable evidence-grounded answers."""
 
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -108,6 +109,7 @@ def create_app(
         description="可复现的本地 RAG 检索、原文核对与评测 API。",
         version="0.3.0",
     )
+    readers = ui_dir / "readers" if ui_dir else services.settings.project_root / "build" / "readers"
     ui_dir = ui_dir or Path(__file__).parents[1] / "ui"
 
     @app.get("/health", summary="检查服务状态")
@@ -177,7 +179,12 @@ def create_app(
 
     @app.get("/", summary="打开中文演示界面", include_in_schema=False)
     def index() -> FileResponse:
-        return FileResponse(ui_dir / "index.html")
+        return FileResponse(
+            ui_dir / "index.html",
+            headers={
+                "Content-Security-Policy": "default-src 'self'; base-uri 'none'; object-src 'none'; frame-ancestors 'none'"
+            },
+        )
 
     @app.get("/app.js", summary="加载演示脚本", include_in_schema=False)
     def javascript() -> FileResponse:
@@ -198,5 +205,46 @@ def create_app(
     @app.get("/local-worker.js", include_in_schema=False)
     def local_worker() -> FileResponse:
         return FileResponse(ui_dir / "local-worker.js", media_type="application/javascript")
+
+    @app.get("/documents.js", include_in_schema=False)
+    def documents() -> FileResponse:
+        return FileResponse(ui_dir / "documents.js", media_type="application/javascript")
+
+    @app.get("/readers/ready", include_in_schema=False)
+    def readers_ready() -> dict:
+        required = (
+            "zip-core.min.js",
+            "pdf.min.mjs",
+            "pdf.worker.min.mjs",
+            "cmaps/LICENSE",
+            "standard_fonts/LICENSE_FOXIT",
+            "standard_fonts/LICENSE_LIBERATION",
+            "zip-LICENSE",
+            "pdf-LICENSE",
+        )
+        return {"installed": all((readers / name).is_file() for name in required)}
+
+    @app.get("/readers/{asset:path}", include_in_schema=False)
+    def reader_file(asset: str) -> FileResponse:
+        if asset not in {
+            "zip-core.min.js",
+            "pdf.min.mjs",
+            "pdf.worker.min.mjs",
+        } and not re.fullmatch(
+            r"(?:cmaps/[A-Za-z0-9_.-]+\.bcmap|standard_fonts/[A-Za-z0-9_.-]+\.(?:ttf|pfb))", asset
+        ):
+            raise HTTPException(status_code=404)
+        path = readers / asset
+        if not path.is_file() or not path.resolve().is_relative_to(readers.resolve()):
+            raise HTTPException(status_code=404)
+        return FileResponse(
+            path,
+            media_type="application/octet-stream"
+            if asset.endswith((".bcmap", ".ttf", ".pfb"))
+            else "application/javascript",
+            headers={
+                "Content-Security-Policy": "default-src 'none'; connect-src 'self'; script-src 'self'"
+            },
+        )
 
     return app
