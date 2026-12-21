@@ -179,10 +179,39 @@ code, pre { font-family: "SFMono-Regular", Consolas, "Liberation Mono", monospac
 .file-panel li button { padding: 5px 10px; font-size: 13px; }
 .file-panel .add-files { background: var(--forest); color: #fff; }
 .file-panel .add-files:enabled:hover { background: #183a33; }
-#reason { overflow-wrap: anywhere; }
+#reason, #result-meta { overflow-wrap: anywhere; }
 .file-match { display: flex; align-items: center; gap: 6px; cursor: pointer; }
 .file-match input { accent-color: var(--forest); height: 17px; width: 17px; margin: 0; }
-.file-panel .error { color: #8e4236; }
+.file-scope details { border: 1px solid var(--line); border-radius: 6px; background: #fafbf9; }
+.file-scope summary { padding: 10px 12px; font-weight: 600; }
+.file-scope.limited details { background: #f3f8f5; border-color: #93b29f; }
+.file-scope fieldset { min-width: 0; padding: 0 12px 8px; margin: 0; border: none; }
+.file-scope fieldset p { color: var(--muted); line-height: 1.5; font-size: 13px; margin: 0 0 8px; }
+.file-scope input[type=search] {
+  width: 100%; padding: 9px 10px; border: 1px solid #bac4bd; border-radius: 4px; font: inherit;
+}
+.file-scope .file-actions { margin: 8px 0; }
+.file-scope .scope-filtered { background: var(--forest); color: #fff; }
+.file-scope .scope-filtered:enabled:hover { background: #183a33; }
+.scope-list { max-height: 230px; overflow-y: auto; overscroll-behavior: contain; }
+.scope-file { display: flex; align-items: center; gap: 8px; border-top: 1px solid var(--line); }
+.scope-file label {
+  display: flex; min-width: 0; align-items: center; gap: 8px; flex: 1;
+  min-height: 44px; padding: 5px 0; margin: 0; cursor: pointer;
+}
+.scope-file input { accent-color: var(--forest); flex: none; margin: 0; width: 17px; height: 17px; }
+.scope-hits {
+  color: var(--forest); background: #deede4; border-radius: 12px; padding: 1px 7px;
+  font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap;
+}
+.scope-file button {
+  font: inherit; font-size: 13px; min-height: 44px; border: none; padding: 0 3px;
+  color: var(--forest); background: none; cursor: pointer;
+}
+.scope-file button:hover { text-decoration: underline; }
+.scope-file button:focus-visible, .scope-file input:focus-visible { outline-offset: -1px; }
+.file-scope fieldset:disabled, .citation-tools button:disabled { opacity: .55; }
+.file-panel .error, .scope-warning { color: #8e4236; }
 .file-comparison:not(:empty) {
   border-left: 3px solid var(--forest);
   margin: 12px 0;

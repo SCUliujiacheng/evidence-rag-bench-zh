@@ -1,0 +1,171 @@
+// Optional integration test with isolated Chromium and synthetic documents only.
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import { createRequire } from "node:module";
+
+const { chromium } = createRequire(import.meta.url)("playwright");
+const url = new URL(process.argv[2] || "http://127.0.0.1:8000/");
+assert.ok(["127.0.0.1", "localhost"].includes(url.hostname) && url.protocol === "http:");
+const width = Number(process.argv[3]) || 1280;
+const browser = await chromium.launch();
+const file = (name, value) => ({ name, mimeType: "text/plain", buffer: Buffer.from(value) });
+const digest = bytes => createHash("sha256").update(bytes).digest("hex");
+const key = "ORD-731";
+const a = file("Éast.csv", ("📦 ORD-7310 / " + key + "\n").repeat(13));
+const b = file("West.csv", "区域\n" + key + "\n尾行");
+const c = file("unrelated.txt", "No matches");
+const hidden = file("excluded.txt", ("private " + key + "\n").repeat(36));
+const errors = [];
+try {
+  const page = await browser.newPage({ viewport: { width, height: 950 }, reducedMotion: "reduce" });
+  page.setDefaultTimeout(9000);
+  page.on("pageerror", error => errors.push(String(error)));
+  page.on("request", req => {
+    if (!req.url().startsWith(url.origin + "/") || req.method() !== "GET") errors.push(req.url());
+  });
+  page.on("dialog", dialog => dialog.accept());
+  const l = sel => page.locator(sel);
+  const files = l("input[type=file]");
+  const scope = l(".file-scope summary");
+  const filter = l(".file-scope input[type=search]");
+  const cards = l(".evidence-card");
+  const selected = () => l(".scope-file input:checked").evaluateAll(items => items.map(item => item.value));
+  const row = name => l(".scope-file").filter({ hasText: name });
+  const ready = async n => {
+    await l("#result[aria-busy=false]").waitFor();
+    await l("#status").filter({ hasText: " / " + n + " " }).waitFor();
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  };
+  const pick = async (target, upload) => {
+    const chooser = page.waitForEvent("filechooser");
+    await target.click();
+    await (await chooser).setFiles(upload);
+  };
+  const download = async selector => {
+    const saved = page.waitForEvent("download");
+    await l(selector).click();
+    return readFile(await (await saved).path());
+  };
+  const report = async () => JSON.parse(await download(".save-page"));
+  const open = async () => {
+    await page.goto(url.href);
+    await l(".open-files").click();
+  };
+  await open();
+  await files.setInputFiles([a, b, c, hidden]);
+  await scope.waitFor();
+  await l("#question").fill(key);
+  await l(".submit-button").click();
+  await ready(50);
+  assert.deepEqual(await l(".scope-hits").allTextContents(), ["13", "1", "0", "36"]);
+  await cards.filter({ hasText: a.name }).first().locator(".scope-shortcut").click();
+  await ready(13);
+  assert.deepEqual(await selected(), [a.name]);
+  await scope.click();
+  await filter.fill("missing");
+  assert.ok(await l(".scope-filtered").isDisabled());
+  await filter.fill("e\u0301AST");
+  assert.equal(await l(".scope-file:visible").count(), 1);
+  await filter.fill(".CSV");
+  await ready(13);
+  await l(".scope-filtered").click();
+  await ready(14);
+  await l(".next-files").click();
+  await ready(14);
+  assert.match(await l(".previous-files").innerText(), /^(Previous|上一页)$/);
+  assert.equal(await cards.count(), 4);
+  const lastPage = await report();
+  assert.equal(lastPage.offset, 10);
+  assert.equal(lastPage.total, 14);
+  assert.equal(lastPage.scope, "selection");
+  assert.deepEqual(lastPage.fileHits, { [a.name]: 13, [b.name]: 1 });
+  assert.deepEqual(await l(".scope-hits").allTextContents(), ["13", "1", "", ""]);
+  assert.deepEqual(lastPage.files.map(f => f.name), [a.name, b.name]);
+  assert.ok(!JSON.stringify(lastPage).includes("excluded"));
+  for (const r of lastPage.rows) {
+    assert.equal(Array.from(r.text).slice(r.hit.start - 1, r.hit.end).join(""), key);
+    assert.ok(!("previous" in r) && !("next" in r));
+  }
+  await l(".previous-files").click();
+  await ready(14);
+  assert.equal(await cards.count(), 10);
+  await row(a.name).locator("input").uncheck();
+  await ready(1);
+  assert.equal(await cards.locator("h3").innerText(), b.name);
+  await cards.locator(".toggle-context").click();
+  assert.deepEqual(await cards.locator(".context-row .passage").allTextContents(), ["区域", "尾行"]);
+  await row(a.name).locator("input").check();
+  await ready(14);
+  await page.evaluate(() => scrollTo(0, 0));
+  if (process.argv[4]) await page.screenshot({ fullPage: true, path: process.argv[4] });
+
+  // Selection and query survive a checkpoint reload and an archive reopen.
+  const archive = await download(".save-library");
+  const { data } = JSON.parse(archive);
+  assert.equal(data.files.length, 4);
+  assert.deepEqual(data.scope, [a.name, b.name]);
+  await l(".file-recovery summary").click();
+  await l(".pin-files:enabled").click();
+  await l(".restore-latest:enabled").waitFor();
+  await open();
+  await l(".file-recovery summary").click();
+  await l(".restore-latest:enabled").click();
+  await ready(14);
+  assert.deepEqual(await selected(), [a.name, b.name]);
+  await l("#result .scope-shortcut").first().click();
+  await ready(50);
+  await pick(l(".open-library"), file("scope.evidence.json", archive));
+  await ready(14);
+  data.scope = ["wrong.txt"];
+  const changed = JSON.stringify({ data, sha256: digest(JSON.stringify(data)) });
+  await pick(l(".open-library"), file("bad.evidence.json", changed));
+  await l(".file-panel > .error").waitFor();
+  await ready(14);
+  assert.deepEqual(await selected(), [a.name, b.name]);
+
+  // Selected slots track renames, unselected updates and new files stay out.
+  const renamed = file("E\u0301AST.CSV", "Updated " + key);
+  const added = file("new.txt", key);
+  await pick(l(".sync-files"), [renamed, added, file(c.name, key)]);
+  await l(".apply-updates").click();
+  await ready(2);
+  assert.deepEqual(await selected(), [renamed.name, b.name]);
+  assert.equal((await report()).files[0].sha256, digest(renamed.buffer));
+  await l(".undo-files").click();
+  await ready(14);
+  assert.deepEqual(await selected(), [a.name, b.name]);
+  await pick(l(".add-files"), added);
+  await l(".submit-button:enabled").waitFor();
+  await ready(14);
+  await scope.click();
+  await row(b.name).locator(".scope-only").click();
+  await ready(1);
+  await l(".file-panel > details:not(.file-recovery) summary").click();
+  const manager = name => l(".file-panel > details li").filter({ hasText: name });
+  await pick(manager(b.name).locator("button").first(), file("renamed.md", key));
+  await l(".submit-button:enabled").waitFor();
+  await ready(1);
+  assert.deepEqual(await selected(), ["renamed.md"]);
+  await manager("renamed.md").locator("button").last().click();
+  await l(".scope-warning").waitFor();
+  assert.deepEqual(await selected(), []);
+  assert.ok(await l(".submit-button").isDisabled());
+  assert.equal(await cards.count(), 0);
+  await l(".undo-files").click();
+  await ready(1);
+  assert.deepEqual(await selected(), ["renamed.md"]);
+  await row(c.name).locator(".scope-only").click();
+  await l("#result[aria-busy=false]").waitFor();
+  assert.equal(await cards.count(), 0);
+  assert.equal(await l(".save-page").count(), 0);
+  await l("#result .scope-shortcut").click();
+  await ready(51);
+  assert.equal((await report()).scope, "all");
+  await l(".clear-files").click();
+  assert.ok(await l(".file-scope").isHidden());
+  assert.deepEqual(errors, []);
+  console.log("PASS scope, filtering, offsets, pagination, private export, restore, malformed selection, update, undo and reset", { width });
+} finally {
+  await browser.close();
+}

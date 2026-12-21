@@ -145,6 +145,28 @@ function findText(item, lower, needle, guardStart, guardEnd) {
   return -1;
 }
 
+// Pick the passages before ranking. A result page and its neighbors use this
+// exact view, even if a high-scoring file outside the selection has many hits.
+function searchView(index, scope, literal) {
+  if (scope == null) return index;
+  if (!Array.isArray(scope) || !scope.length || scope.length > index.files.length) fail("scope");
+  const names = new Set(scope);
+  const files = index.files.filter(file => names.has(file.name));
+  if (files.length !== scope.length) fail("scope");
+  const passages = index.passages.filter(item => names.has(item.file));
+  const view = { ...index, files, passages, scope: files.map(file => file.name) };
+  if (literal) return view;
+  // Reuse the packed term counts. Recomputing the frequency and length
+  // statistics makes BM25 equivalent to indexing only the selected files.
+  view.df = new Uint32Array(index.vocab.size);
+  view.totalLength = 0;
+  for (const item of passages) {
+    view.totalLength += item.length;
+    for (let i = item.start; i < item.end; i++) view.df[index.bag[i] >>> 10]++;
+  }
+  return view;
+}
+
 function search(index, query, literal) {
   query = query.trim();
   if (!query || Array.from(query).length > maxQuery || /[\r\n]/.test(query)) fail("query");
@@ -189,7 +211,13 @@ function search(index, query, literal) {
     matches.push({ pos, at, exact, score });
   }
   matches.sort((a, b) => Number(b.exact) - Number(a.exact) || b.score - a.score);
-  return { matches, requiredIds, mode: phraseOnly ? "literal" : "bm25", query };
+  // Count each matching line, paragraph or page once, after window deduplication.
+  const fileHits = new Map(index.files.map(file => [file.name, 0]));
+  for (const match of matches) {
+    const file = index.passages[match.pos].file;
+    fileHits.set(file, fileHits.get(file) + 1);
+  }
+  return { matches, fileHits, requiredIds, mode: phraseOnly ? "literal" : "bm25", query };
 }
 
 // A partial BM25 result can match only one term. Mark that actual term,
@@ -274,10 +302,17 @@ self.onmessage = async ({ data }) => {
       self.postMessage({ type, files: index.files, encoding: index.encoding, passages: index.passages.length });
       return;
     }
-    if (type === "search") result = search(index, data.query, data.literal);
-    const { matches, query, mode, requiredIds } = result;
+    if (type === "search") {
+      result = null;
+      const view = searchView(index, data.scope, data.literal);
+      result = { ...search(view, data.query, data.literal), view };
+    }
+    if (!result || !Number.isSafeInteger(offset) || offset < 0 ||
+        (offset && offset >= result.matches.length)) fail("query");
+    const { matches, query, mode, requiredIds, view } = result;
     self.postMessage({
-      type, id, query, mode, requiredIds, offset, total: matches.length, rows: matches.slice(offset, offset + 10).map((match) => resultRow(index, match, query, requiredIds)),
+      type, id, query, mode, requiredIds, offset, total: matches.length, scope: view.scope ?? null, fileHits: result.fileHits,
+      rows: matches.slice(offset, offset + 10).map((match) => resultRow(view, match, query, requiredIds)),
     });
   } catch (error) {
     self.postMessage({ type, id, error: error.code || "failed", file: error.file });

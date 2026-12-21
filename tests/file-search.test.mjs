@@ -19,6 +19,49 @@ const input = (name, content) => Object.assign(new Blob([content]), { name });
 const load = (files, encoding = "utf-8") => ({ type: "import", files, encoding });
 const query = (query, literal = false) => ({ type: "search", query, literal });
 
+test("restricted BM25 scores, ordinals, context and pages equal a separately indexed subset", async () => {
+  const send = worker(), subset = worker();
+  const a = input("Q1.txt", "rare order\n".repeat(13) + "rare\norder");
+  const b = input("Q2.txt", "other rare\n🦆 order");
+  const extra = input("excluded.txt", "rare order\n".repeat(200) + "rare other");
+  await send(load([extra, a, input("excluded2.txt", "order"), b]));
+  await subset(load([a, b]));
+  for (const literal of [false, true]) {
+    const q = query(literal ? "order" : "rare order", literal);
+    const first = await send({ ...q, scope: ["Q2.txt", "Q1.txt"] });
+    const expected = await subset(q);
+    assert.equal(first.total, expected.total);
+    assert.deepEqual(first.fileHits, expected.fileHits);
+    assert.equal(first.fileHits.get("Q1.txt") + first.fileHits.get("Q2.txt"), first.total);
+    assert.equal(first.fileHits.has("excluded.txt"), false);
+    assert.deepEqual(first.rows, expected.rows);
+    assert.deepEqual(first.scope, ["Q1.txt", "Q2.txt"]);
+    const page = { type: "page", offset: 10 };
+    const next = await send(page);
+    assert.deepEqual(next.rows, (await subset(page)).rows);
+    assert.deepEqual(next.scope, first.scope);
+    assert.deepEqual(next.fileHits, first.fileHits);
+  }
+  const none = await send({ ...query("other"), scope: ["Q1.txt"] });
+  assert.equal(none.total, 0);
+  assert.equal(none.fileHits.get("Q1.txt"), 0);
+  assert.equal((await send(query("other"))).total, 2);
+});
+
+test("unknown, duplicated or empty selections never run an unrestricted query or reuse stale pages", async () => {
+  const send = worker();
+  await send(load([input("one.txt", "yes\n".repeat(30)), input("two.txt", "yes")]));
+  for (const scope of [[], ["missing.txt"], ["one.txt", "one.txt"], "two.txt", [1], ["ONE.txt"]]) {
+    assert.equal((await send(query("yes"))).total, 31);
+    assert.equal((await send({ ...query("yes"), scope })).error, "scope");
+    assert.ok((await send({ type: "page", offset: 10 })).error);
+  }
+  const one = await send({ ...query("yes"), scope: ["two.txt"] });
+  assert.equal(one.total, 1);
+  assert.equal(one.rows[0].file, "two.txt");
+  assert.equal(one.rows[0].previous, null);
+});
+
 test("source locators preserve CRLF, Unicode characters, empty lines and markup", async () => {
   const send = worker();
   const content = "\ufeff标题\r\n\r\n计划，Stock-009<img src=local>\n新库存 0800\r车次调整";
@@ -148,6 +191,27 @@ const {packLibrary, unpackLibrary, libraryChecksum} = runInNewContext(
   librarySource + "\n({packLibrary, unpackLibrary, libraryChecksum})",
   { crypto: webcrypto, File, Blob, TextEncoder, atob, btoa }
 );
+
+test("JSON and binary libraries keep the whole collection and validated search scope, including a paused selection", async () => {
+  for (const size of [12, 5 * 1024 * 1024]) {
+    const files = [input("未选.pdf", new Uint8Array(size)), input("查.txt", "原文")];
+    for (const scope of [null, ["查.txt"], []]) {
+      const packed = await packLibrary(files, "UTF-8", "原文", true, undefined, scope);
+      const saved = await unpackLibrary(new Blob([packed]));
+      assert.equal(saved.files.length, 2);
+      assert.deepEqual(structuredClone(saved.scope), scope);
+    }
+  }
+  const json = await packLibrary([input("a.txt", "x")], "UTF-8", "x", false);
+  const { data } = JSON.parse(json);
+  assert.equal("scope" in data, false);
+  assert.equal((await unpackLibrary(new Blob([json]))).scope, null);
+  for (const scope of [null, ["A.txt"], ["a.txt", "a.txt"], "a.txt", 0, [false]]) {
+    const modified = { ...data, scope };
+    const body = JSON.stringify({ data: modified, sha256: await libraryChecksum(modified) });
+    await assert.rejects(unpackLibrary(new Blob([body])), /library/);
+  }
+});
 
 test("portable library restores exact bytes, mixed alphabets, encoding, query and mode", async () => {
   const binary = new Uint8Array(40000).map((_, i) => i % 256);
