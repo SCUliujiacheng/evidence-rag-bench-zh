@@ -97,13 +97,25 @@ function updatedScope(before, files, operation) {
     .map(file => file.name);
 }
 
-async function packLibrary(files, encoding, query, literal, metadata, scope = null) {
+function checkedPosition(position, files, scope, query) {
+  if (!position || !query.trim() || !files.some(item => item.name === position.file)
+      || (scope !== null && !scope.includes(position.file))
+      || typeof position.sha256 !== "string" || !/^[a-f0-9]{64}$/.test(position.sha256)
+      || !["line", "paragraph", "page"].includes(position.unit)
+      || !Number.isSafeInteger(position.line) || position.line < 1
+      || !Number.isSafeInteger(position.column) || position.column < 1) throw new Error("library");
+  const { file, sha256, unit, line, column } = position;
+  return { file, sha256, unit, line, column };
+}
+
+async function packLibrary(files, encoding, query, literal, metadata, scope = null, position = null) {
   checkFiles(files);
   if (Array.from(query).length > 256 || /[\r\n]/.test(query)) throw new Error("query");
   const binaryFormat = files.reduce((sum, file) => sum + file.size, 0) > 4 * 1024 * 1024;
   const format = binaryFormat ? "evidence-library-v2" : "evidence-library-v1";
   const data = { format, encoding, query, literal, files: [] };
   if (scope !== null) data.scope = checkedScope(files, scope);
+  if (position !== null) data.position = checkedPosition(position, files, scope, query);
   for (const file of files) {
     if (binaryFormat) {
       const known = metadata?.find((item) => item.name === file.name && item.bytes === file.size);
@@ -171,7 +183,8 @@ async function unpackLibrary(blob, signal) {
     if (binaryFormat && offset !== blob.size) throw new Error();
     checkFiles(files);
     const scope = Object.hasOwn(data, "scope") ? checkedScope(files, data.scope) : null;
-    return { files, encoding: data.encoding, query: data.query, literal: data.literal, scope };
+    const position = Object.hasOwn(data, "position") ? checkedPosition(data.position, files, scope, data.query) : null;
+    return { files, encoding: data.encoding, query: data.query, literal: data.literal, scope, position };
   } catch {
     throw new Error("library");
   }
@@ -261,6 +274,9 @@ function createFileSearch() {
     empty: "未找到匹配的原文。请更换关键词，或取消精确匹配。",
     note: "每行、段或页展示最佳匹配片段。结果仅代表词语命中，请核对上下文。",
     hits: "处匹配", save: "导出本页 JSON", previousPage: "上一页", next: "下一页",
+    page: "结果页码", jump: "跳转", pageError: n => "请输入 1 到 " + n + " 之间的整数页码。",
+    resumed: n => "回到上次查看的位置（当前第 " + n + " 条）", marker: "上次查看",
+    lost: "原文件或命中位置已变，已从头检索。",
     scope: "检索范围", whole: "全库", allFiles: n => "全部 " + n + " 份", selected: (n, total) => "已选 " + n + " / " + total + " 份",
     filter: "按文件名筛选", only: "只查这份", useVisible: n => "只查筛出的 " + n + " 份", all: "恢复全库",
     scopeHelp: "勾选后自动重查，数字是各文件的命中数。输入文件名只筛选列表。", noNames: "文件名没有匹配项。",
@@ -277,11 +293,11 @@ function createFileSearch() {
     shelf: "本浏览器恢复点", pin: "保存恢复点", forget: "删除恢复点",
     current: "打开最新", previous: "打开上一版", none: "暂无恢复点。", storing: "正在保存恢复点…",
     localNote: "手动保留最近两版。仅限同一浏览器和地址，清除网站数据可能丢失。长期保存请下载资料库。",
-    consent: "将全部原件（含未选文件）、元数据、检索词、范围和模式以未加密形式保存在当前浏览器？共用电脑或同地址的其他程序可能读到。只保留最近两版。\n",
+    consent: "将全部原件（含未选文件）、元数据、检索词、范围、模式和阅读位置以未加密形式保存在当前浏览器？共用电脑或同地址的其他程序可能读到。只保留最近两版。\n",
     forgetConfirm: "删除此地址在本浏览器中的所有恢复点？本页文件和已下载的资料库会保留。",
     snapshot: (date, n) => date + " · " + n + " 份",
     saved: "已保存本次快照。后续修改需重新保存。", forgotten: "本浏览器的恢复点已删除。",
-    open: "打开资料库", archive: "保存资料库", privacy: "保存未加密的资料库？文件包含全部原件（含未选文件）、元数据、当前检索词及范围。请保存在私人位置。",
+    open: "打开资料库", archive: "保存资料库", privacy: "保存未加密的资料库？文件包含全部原件（含未选文件）、元数据、当前检索词、范围、模式和阅读位置。请保存在私人位置。",
     ids: "本次要求片段中同时包含完整编号", noIds: "没有同时包含这些完整编号的片段。请核对编号或分别查找。",
     errors: {
       storage: "无法使用浏览器存储。请检查可用空间和网站权限，或直接下载资料库。",
@@ -314,6 +330,9 @@ function createFileSearch() {
     empty: "No matching lines. Try other keywords or turn off exact matching.",
     note: "Results show the best excerpt for each matching line, paragraph or page. Check the surrounding text before relying on a match.",
     hits: "matches", save: "Export page as JSON", previousPage: "Previous", next: "Next",
+    page: "Result page", jump: "Go", pageError: n => "Enter a whole page number from 1 to " + n + ".",
+    resumed: n => "Return to last viewed result (" + n + ")", marker: "Last viewed",
+    lost: "The original file or match changed. Search restarted from the beginning.",
     scope: "Search scope", whole: "All files", allFiles: n => "All files (" + n + ")", selected: (n, total) => n + " of " + total + " selected",
     filter: "Filter by filename", only: "Only this file", useVisible: n => "Use filtered (" + n + ")", all: "Search all files",
     scopeHelp: "Check files to rerun the query and see matches per file. Typing a name only filters the list.", noNames: "No filenames match.",
@@ -330,11 +349,11 @@ function createFileSearch() {
     shelf: "Browser checkpoints", pin: "Save checkpoint", forget: "Delete checkpoints",
     current: "Open latest", previous: "Open previous", none: "No saved copies.", storing: "Saving checkpoint…",
     localNote: "Manually save up to two versions for this browser and address. Clearing site data may remove both. Download a library for long-term use.",
-    consent: "Keep all originals (even unselected files), metadata, query, scope and mode unencrypted in this browser? Other people on this computer or apps at the same address could read them. Only the last two versions are kept.\n",
+    consent: "Keep all originals (even unselected files), metadata, query, scope, mode and reading position unencrypted in this browser? Other people on this computer or apps at the same address could read them. Only the last two versions are kept.\n",
     forgetConfirm: "Delete all checkpoints for this address in this browser? The open files and downloads will remain.",
     snapshot: (date, n) => date + " · " + n + " files",
     saved: "Checkpoint saved. Save again after editing.", forgotten: "Browser checkpoints deleted.",
-    open: "Open library", archive: "Save library", privacy: "Save an unencrypted library containing all originals (even unselected files), metadata, query and search scope? Choose a private location.",
+    open: "Open library", archive: "Save library", privacy: "Save an unencrypted library containing all originals (even unselected files), metadata, query, scope, mode and reading position? Choose a private location.",
     ids: "Each excerpt must contain all of these full IDs", noIds: "No excerpt contains all the full IDs. Check the IDs or search separately.",
     errors: {
       storage: "Browser storage unavailable. Check free space and site permissions, or download a library.",
@@ -477,9 +496,22 @@ function createFileSearch() {
     return node;
   }
 
+  function readingPosition() {
+    if (!lastResult || questionInput.value.trim() !== lastResult.query) return null;
+    const { offset, resumeAt, rows } = lastResult;
+    // Follow the same row across repeated updates, even after it moves
+    // into the middle of another page. A fresh first page needs no marker.
+    const resumed = resumeAt !== null && resumeAt >= offset;
+    if (!offset && !resumed) return null;
+    const { file, unit, line, column } = rows[resumed ? resumeAt - offset : 0];
+    const { sha256 } = corpus.files.find(item => item.name === file);
+    return { file, sha256, unit, line, column };
+  }
+
   function capture() {
     if (!corpus) return;
-    return { files: originals, encoding: corpus.encoding, query: questionInput.value, literal: literal.checked, scope };
+    return { files: originals, encoding: corpus.encoding, query: questionInput.value, literal: literal.checked, scope,
+      position: readingPosition() };
   }
 
   function reset(restore) {
@@ -591,7 +623,7 @@ function createFileSearch() {
     }
     refreshScope();
     const query = questionInput.value.trim();
-    if (query && scope?.length !== 0) ask(query, 0, reveal);
+    if (query && scope?.length !== 0) ask(query, null, reveal);
     else clearResult();
   }
 
@@ -744,7 +776,7 @@ function createFileSearch() {
     try {
       if (operation === "store") {
         const copy = capture();
-        const packed = await packLibrary(copy.files, copy.encoding, copy.query.trim(), copy.literal, active.files, copy.scope);
+        const packed = await packLibrary(copy.files, copy.encoding, copy.query.trim(), copy.literal, active.files, copy.scope, copy.position);
         if (owner !== session || active !== corpus) return;
         versions = await recoveryStore("store", expected, {
           id: crypto.randomUUID(), time: Date.now(), count: active.files.length,
@@ -806,7 +838,7 @@ function createFileSearch() {
       manageFiles(false);
       busy(false);
       if (resultBefore && !lastResult && questionInput.value.trim() === resultBefore.query &&
-          literal.checked === before.literal) ask(resultBefore.query, resultBefore.offset);
+          literal.checked === before.literal) ask(resultBefore.query, null, true, before.position);
     }
     try {
       const candidate = new Worker("/local-worker.js");
@@ -881,7 +913,10 @@ function createFileSearch() {
             return;
           }
           questionInput.focus();
-          if (questionInput.value.trim()) ask(questionInput.value.trim());
+          const query = questionInput.value.trim();
+          const resume = restored || (operation !== "replace" && before);
+          const sameQuery = resume && query === resume.query.trim() && literal.checked === resume.literal;
+          if (query) ask(query, null, true, sameQuery ? resume.position : null);
         } else if (worker === candidate && data.id === requestNumber) {
           setBusy(false);
           if (data.error) showError(strings.errors[data.error] || strings.errors.failed);
@@ -902,7 +937,7 @@ function createFileSearch() {
     const active = corpus;
     saveLibrary.disabled = true;
     try {
-      const archive = await packLibrary(originals, active.encoding, questionInput.value.trim(), literal.checked, active.files, scope);
+      const archive = await packLibrary(originals, active.encoding, questionInput.value.trim(), literal.checked, active.files, scope, readingPosition());
       if (active === corpus && !loading) {
         if (typeof archive === "string") saveJson(archive, "my-files.evidence.json");
         else saveBlob(archive, "my-files.evidence");
@@ -917,7 +952,7 @@ function createFileSearch() {
     }
   }
 
-  function ask(query, offset = 0, reveal = true) {
+  function ask(query, offset = null, reveal = true, position = null) {
     if (!worker || loading || scope?.length === 0) return;
     clearResult();
     scrollToResults = reveal;
@@ -927,7 +962,8 @@ function createFileSearch() {
     status.textContent = copy.searching;
     submittedQuestion.textContent = copy.query + query;
     submittedQuestion.hidden = false;
-    worker.postMessage({ type: offset === 0 ? "search" : "page", offset, id: requestNumber, query, literal: literal.checked, scope });
+    worker.postMessage({ type: offset === null ? "search" : "page", offset, position,
+      id: requestNumber, query, literal: literal.checked, scope });
   }
 
   function download() {
@@ -1063,10 +1099,36 @@ function createFileSearch() {
     content.append(controls, manual);
   }
 
+  function pageJump({ offset, total, query }) {
+    const count = Math.ceil(total / 10);
+    const form = element("form", "", "page-jump");
+    const page = document.createElement("input");
+    page.inputMode = "numeric";
+    page.autocomplete = "off";
+    page.value = String(1 + offset / 10);
+    page.setAttribute("aria-label", strings.page);
+    page.addEventListener("focus", () => page.select());
+    page.addEventListener("input", () => page.setCustomValidity(""));
+    const go = element("button", strings.jump);
+    go.type = "submit";
+    form.append(page, element("span", "/ " + count), go);
+    form.addEventListener("submit", event => {
+      event.preventDefault();
+      const n = Number(page.value);
+      if (!/^\d+$/.test(page.value) || n < 1 || n > count) {
+        page.setCustomValidity(strings.pageError(count));
+        page.reportValidity();
+      } else if ((n - 1) * 10 !== offset) {
+        ask(query, (n - 1) * 10);
+      }
+    });
+    return form;
+  }
+
   function render(data) {
     lastResult = data;
     showFileHits(data.fileHits);
-    const { query, offset, rows, total } = data;
+    const { query, offset, rows, total, resumeAt } = data;
     const label = scope?.length === 1 ? scope[0] : scopeLabel();
     resultMeta.textContent = strings.title + " · " + label + " · " + (data.mode === "bm25" ? "BM25" : strings.literal);
     status.textContent = total ? (offset + 1) + "–" + (offset + rows.length) + " / " + total + " " + strings.hits : strings.empty;
@@ -1075,6 +1137,7 @@ function createFileSearch() {
       reason.hidden = false;
       if (!total) status.textContent = strings.noIds;
     }
+    if (resumeAt === -1) status.append(element("span", strings.lost, "resume-note"));
     if (scope !== null) {
       const all = button(strings.all, () => selectScope(null, true), "scope-shortcut");
       all.disabled = scopeControls.disabled;
@@ -1082,10 +1145,21 @@ function createFileSearch() {
     }
     if (offset) pageTools.append(button(strings.previousPage, () => ask(query, offset - 10), "previous-files"));
     if (offset + rows.length < total) pageTools.append(button(strings.next, () => ask(query, offset + 10), "next-files"));
+    if (total > 10) pageTools.append(pageJump(data));
     if (total) pageTools.append(button(strings.save, download, "save-page"));
     rows.forEach((row, index) => {
       const card = element("article", "", "evidence-card");
+      if (offset >= 90) card.classList.add("large-number");
       const content = element("div", "", "evidence-content");
+      if (resumeAt === offset + index) {
+        card.classList.add("resumed");
+        card.tabIndex = -1;
+        content.append(element("span", strings.marker, "resume-marker"));
+        status.append(button(strings.resumed(resumeAt + 1), () => {
+          card.focus({ preventScroll: true });
+          card.scrollIntoView({ block: "start" });
+        }, "resume-note"));
+      }
       content.append(element("h3", row.file));
       addSource(content, row);
       card.append(element("span", String(offset + index + 1), "evidence-number"), content);

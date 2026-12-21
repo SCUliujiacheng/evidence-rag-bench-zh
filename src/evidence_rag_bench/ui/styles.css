@@ -161,6 +161,19 @@ code, pre { font-family: "SFMono-Regular", Consolas, "Liberation Mono", monospac
 .open-files:hover, .file-actions button:enabled:hover { background: #e3f0e6; }
 .file-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
 .file-actions:empty { margin: 0; }
+.page-jump { display: flex; align-items: center; flex-wrap: wrap; gap: 7px; margin: 0; color: var(--muted); font-size: 14px; }
+.page-jump input {
+  width: 4.25em; min-height: 40px; border: 1px solid #bac4bd; border-radius: 4px;
+  font: inherit; font-size: 16px; color: var(--ink); text-align: center; font-variant-numeric: tabular-nums;
+}
+.page-jump input:invalid { border-color: #8e4236; }
+.resume-note { display: block; color: var(--forest); font-weight: 600; }
+button.resume-note { padding: 6px 0; background: none; border: 0; text-align: start; font-size: inherit; text-decoration: underline; text-underline-offset: 3px; }
+button.resume-note:hover { color: #183a33; }
+.resume-marker { display: inline-block; color: white; background: var(--forest); margin-bottom: 6px; padding: 3px 8px; font-size: 13px; border-radius: 4px; }
+.evidence-card.resumed { margin-top: 12px; border-top: 2px solid var(--forest); scroll-margin-top: 12px; }
+.evidence-card.large-number { grid-template-columns: minmax(3.3em, max-content) minmax(0, 1fr); gap: 12px; }
+.large-number .evidence-number { font-size: 17px; line-height: 1.6; font-variant-numeric: tabular-nums; overflow-wrap: normal; }
 .passage mark { background: #f9e9a9; color: inherit; }
 .file-actions button:disabled { cursor: default; opacity: .55; }
 .file-panel {
@@ -232,7 +245,7 @@ code, pre { font-family: "SFMono-Regular", Consolas, "Liberation Mono", monospac
 .evidence-content h3, .evidence-number { overflow-wrap: anywhere; }
 @media (max-width: 960px) {
   .evidence-number { font-size: 17px; }
-  .file-actions button, .open-files { min-height: 44px; }
+  .file-actions button, .open-files, .page-jump input, button.resume-note { min-height: 44px; }
 }
 
 .citation-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 16px; margin-top: 12px; }

@@ -19,6 +19,61 @@ const input = (name, content) => Object.assign(new Blob([content]), { name });
 const load = (files, encoding = "utf-8") => ({ type: "import", files, encoding });
 const query = (query, literal = false) => ({ type: "search", query, literal });
 
+test("a saved source survives reordering, failed lookups never resume at a coincidental rank", async () => {
+  const send = worker();
+  const file = input("索引.csv", "记录\n".repeat(41));
+  const front = input("prior.txt", "记录\n".repeat(13));
+  const { files } = await send(load([file]));
+  const position = { file: file.name, sha256: files[0].sha256, unit: "line", line: 31, column: 1 };
+  const q = { ...query("记录", true), position };
+  const old = await send(q);
+  assert.equal(old.resumeAt, 30);
+  assert.equal(old.offset, 30);
+  assert.equal(old.rows[0].line, 31);
+  await send(load([front, file]));
+  const moved = await send(q);
+  assert.equal(moved.resumeAt, 43);
+  assert.equal(moved.offset, 40);
+  assert.equal(moved.total, 54);
+  assert.deepEqual(moved.rows[3], old.rows[0]);
+  const limited = await send({ ...q, scope: [file.name] });
+  assert.equal(limited.resumeAt, old.resumeAt);
+  for (const params of [{ scope: [front.name] }, { query: "缺失" }, { position: { ...position, line: 42 } },
+    { position: { ...position, unit: "page" } }, { position: { ...position, column: 2 } }]) {
+    const missed = await send({ ...q, ...params });
+    assert.equal(missed.resumeAt, -1);
+    assert.equal(missed.offset, 0);
+    if (params.scope) assert.equal(missed.total, 13);
+  }
+  await send(load([input(file.name, "记录\n".repeat(42))]));
+  const changed = await send(q);
+  assert.equal(changed.resumeAt, -1);
+  assert.equal(changed.offset, 0);
+  assert.equal(changed.total, 42);
+  for (const offset of [-10, 3, 1.5, 50, "10", NaN, Infinity]) {
+    assert.equal((await send({ type: "page", offset })).error, "query");
+  }
+  const last = await send({ type: "page", offset: 40 });
+  assert.equal(last.rows.length, 2);
+  assert.equal(last.resumeAt, null);
+});
+
+test("BM25 resume uses the actual best window within a PDF page or a Word paragraph", async () => {
+  for (const [name, unit] of [["report.pdf", "page"], ["report.docx", "paragraph"]]) {
+    const send = worker();
+    const parts = Array(11).fill("abc ".repeat(750) + "stock");
+    const documents = new Map([[name, { unit, parts }]]);
+    const { files } = await send({ ...load([input(name, "sample")]), documents });
+    await send(query("stock"));
+    const { rows: [target] } = await send({ type: "page", offset: 10 });
+    assert.ok(target.column > 1);
+    const position = { file: name, unit, line: 11, column: target.column, sha256: files[0].sha256 };
+    const resumed = await send({ ...query("stock"), position });
+    assert.equal(resumed.resumeAt, 10);
+    assert.deepEqual(resumed.rows[0], target);
+  }
+});
+
 test("restricted BM25 scores, ordinals, context and pages equal a separately indexed subset", async () => {
   const send = worker(), subset = worker();
   const a = input("Q1.txt", "rare order\n".repeat(13) + "rare\norder");
@@ -191,6 +246,27 @@ const {packLibrary, unpackLibrary, libraryChecksum} = runInNewContext(
   librarySource + "\n({packLibrary, unpackLibrary, libraryChecksum})",
   { crypto: webcrypto, File, Blob, TextEncoder, atob, btoa }
 );
+
+test("reading positions are optional, validated and covered by both archive formats", async () => {
+  const position = { file: "A.txt", sha256: "a".repeat(64), unit: "line", line: 11, column: 1 };
+  const files = [input("A.txt", "yes\n".repeat(12)), input("B.pdf", "b")];
+  for (const docs of [files, [...files, input("C.pdf", new Uint8Array(5 * 1024 * 1024))]]) {
+    const packed = await packLibrary(docs, "UTF-8", "yes", true, undefined, ["A.txt"], position);
+    const saved = await unpackLibrary(new Blob([packed]));
+    assert.deepEqual(structuredClone(saved.position), position);
+    const legacy = await packLibrary(docs, "UTF-8", "yes", true);
+    assert.equal((await unpackLibrary(new Blob([legacy]))).position, null);
+  }
+  const { data, sha256 } = JSON.parse(await packLibrary(files, "UTF-8", "yes", true, undefined, ["A.txt"]));
+  const altered = { ...data, position };
+  await assert.rejects(unpackLibrary(new Blob([JSON.stringify({ data: altered, sha256 })])), /library/);
+  for (const invalid of [null, 0, "oops", { file: "B.pdf" }, { file: "missing" }, { sha256: "0" },
+    { unit: "spreadsheet" }, { line: -1 }, { line: 1.6 }, { column: 0 }, { column: "23" }]) {
+    const modified = { ...data, position: invalid && typeof invalid === "object" ? { ...position, ...invalid } : invalid };
+    const body = JSON.stringify({ data: modified, sha256: await libraryChecksum(modified) });
+    await assert.rejects(unpackLibrary(new Blob([body])), /library/);
+  }
+});
 
 test("JSON and binary libraries keep the whole collection and validated search scope, including a paused selection", async () => {
   for (const size of [12, 5 * 1024 * 1024]) {

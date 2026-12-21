@@ -291,10 +291,23 @@ function resultRow(index, match, query, ids) {
   };
 }
 
+// Rankings can change when other files are updated. Resume at the original
+// excerpt only if that file is still in scope and its bytes are unchanged.
+function findPosition({ view, matches }, position) {
+  const { file, sha256, unit, line, column } = position;
+  if (!view.files.some(item => item.name === file && item.sha256 === sha256)) return -1;
+  return matches.findIndex(({ pos }) => {
+    const item = view.passages[pos];
+    return item.file === file && item.unit === unit && item.line === line && item.column === column;
+  });
+}
+
 let index;
 let result;
 self.onmessage = async ({ data }) => {
-  const { type, id, offset = 0 } = data;
+  const { type, id } = data;
+  let offset = data.offset ?? 0;
+  let resumeAt = null;
   try {
     if (type === "import") {
       index = await buildIndex(data.files, data.encoding, data.documents);
@@ -306,12 +319,16 @@ self.onmessage = async ({ data }) => {
       result = null;
       const view = searchView(index, data.scope, data.literal);
       result = { ...search(view, data.query, data.literal), view };
+      if (data.position) {
+        resumeAt = findPosition(result, data.position);
+        offset = resumeAt < 0 ? 0 : Math.floor(resumeAt / 10) * 10;
+      }
     }
-    if (!result || !Number.isSafeInteger(offset) || offset < 0 ||
+    if (!result || !Number.isSafeInteger(offset) || offset < 0 || offset % 10 !== 0 ||
         (offset && offset >= result.matches.length)) fail("query");
     const { matches, query, mode, requiredIds, view } = result;
     self.postMessage({
-      type, id, query, mode, requiredIds, offset, total: matches.length, scope: view.scope ?? null, fileHits: result.fileHits,
+      type, id, query, mode, requiredIds, offset, resumeAt, total: matches.length, scope: view.scope ?? null, fileHits: result.fileHits,
       rows: matches.slice(offset, offset + 10).map((match) => resultRow(view, match, query, requiredIds)),
     });
   } catch (error) {
