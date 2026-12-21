@@ -1,6 +1,10 @@
-// The library is an explicit download. Keep the original bytes in memory so
-// edits to files on disk cannot silently change a saved or extended collection.
+// Keep immutable snapshots in memory. Only an explicit save may download them
+// or write a recovery point to this browser.
 const fileEncodings = ["UTF-8", "GB18030", "UTF-16LE"];
+
+function fileKey(name) {
+  return name.normalize("NFC").toLowerCase();
+}
 
 function checkFiles(files) {
   const mib = 1024 * 1024;
@@ -13,7 +17,7 @@ function checkFiles(files) {
   const names = new Set();
   for (const { name } of files) {
     if (typeof name !== "string" || !name || name.length > 255 || /[\\/\x00-\x1f\u202a-\u202e]/u.test(name)) throw new Error("format");
-    const key = name.normalize("NFC").toLowerCase();
+    const key = fileKey(name);
     if (names.has(key)) throw new Error("duplicate");
     names.add(key);
   }
@@ -31,6 +35,47 @@ async function digest(buffer) {
 
 function libraryChecksum(data) {
   return digest(new TextEncoder().encode(JSON.stringify(data)));
+}
+
+async function snapshot(file) {
+  try {
+    return new File([await file.arrayBuffer()], file.name);
+  } catch {
+    throw Object.assign(new Error("unreadable"), { file: file.name });
+  }
+}
+
+// Match only by filename, never by position or timestamp. Compare the bytes
+// that will actually be applied, even if a disk file changes during review.
+async function planUpdates(originals, metadata, incoming, signal) {
+  checkFiles(incoming);
+  const positions = new Map(originals.map((file, i) => [fileKey(file.name), i]));
+  const merged = [...originals];
+  const changed = [], added = [];
+  let identical = 0;
+  for (const file of incoming) {
+    const index = positions.get(fileKey(file.name));
+    if (index === undefined) {
+      merged.push(file);
+      added.push(file.name);
+    } else {
+      merged[index] = file;
+    }
+  }
+  checkFiles(merged);
+  for (const [i, file] of merged.entries()) {
+    if (file === originals[i]) continue;
+    signal?.throwIfAborted();
+    const copy = await snapshot(file);
+    if (originals[i] && metadata[i].sha256 === await digest(await copy.arrayBuffer())) {
+      identical++;
+      merged[i] = originals[i];
+    } else {
+      merged[i] = copy;
+      if (originals[i]) changed.push({ old: originals[i].name, name: copy.name });
+    }
+  }
+  return { merged, changed, added, identical, retained: originals.length - changed.length - identical };
 }
 
 async function packLibrary(files, encoding, query, literal, metadata) {
@@ -111,10 +156,83 @@ async function unpackLibrary(blob, signal) {
   }
 }
 
+// Two slots in a single transaction: a failed save leaves both versions
+// intact. Compare metadata within the same transaction to reject stale tabs.
+function recoveryStore(action, expected, record) {
+  return new Promise((resolve, reject) => {
+    const request = indexedDB.open("evidence-rag-recovery", 1);
+    let cancelled = false;
+    request.onblocked = () => {
+      cancelled = true;
+      reject(new Error("storage"));
+    };
+    request.onerror = () => reject(new Error("storage"));
+    request.onupgradeneeded = () => {
+      if (cancelled || action !== "store") {
+        request.transaction.abort();
+        if (!cancelled && action === "list") resolve([]);
+      } else request.result.createObjectStore("copies");
+    };
+    request.onsuccess = () => {
+      const db = request.result;
+      db.onversionchange = () => db.close();
+      try {
+        if (cancelled) return;
+        const writing = action === "store" || action === "forget";
+        const tx = db.transaction("copies", writing ? "readwrite" : "readonly");
+        const copies = tx.objectStore("copies");
+        const head = copies.get("head");
+        let result, reason = "storage";
+        tx.onabort = () => reject(new Error(reason));
+        tx.oncomplete = () => resolve(result);
+        head.onsuccess = () => {
+          const versions = head.result ?? [];
+          if (!Array.isArray(versions) || versions.length > 2 ||
+              versions.some(v => !v || !["one", "two"].includes(v.slot) ||
+                typeof v.id !== "string" || v.id.length !== 36 ||
+                !Number.isSafeInteger(v.count) || v.count < 1 || v.count > 100 ||
+                !Number.isSafeInteger(v.time)) ||
+              (versions.length === 2 && versions[0].slot === versions[1].slot)) {
+            tx.abort();
+            return;
+          }
+          if (action === "list") {
+            result = versions;
+            return;
+          }
+          if (expected !== versions[0]?.id) {
+            reason = "stale";
+            tx.abort();
+            return;
+          }
+          if (action === "forget") {
+            copies.clear();
+            result = [];
+          } else if (action === "store") {
+            const slot = versions[0]?.slot === "one" ? "two" : "one";
+            const { archive, ...info } = record;
+            result = [{ ...info, slot }, ...versions.slice(0, 1)];
+            copies.put(archive, slot);
+            copies.put(result, "head");
+          } else {
+            const read = copies.get(versions[action].slot);
+            read.onsuccess = () => { result = read.result; };
+          }
+        };
+      } catch {
+        reject(new Error("storage"));
+      } finally {
+        // Existing transactions finish normally after close().
+        db.close();
+      }
+    };
+  });
+}
+
 // Loaded on desktop only. All indexing and searching happen inside this tab.
 function createFileSearch() {
   const strings = isChinese ? {
-    entry: "检索我的文件", title: "我的文件", hint: "只在本页内存中检索，切换语料或刷新会清空文件。",
+    entry: "检索我的文件", title: "我的文件", hint: "默认只在本页检索。刷新前请保存资料库或创建恢复点。",
     accepted: "TXT、Markdown、CSV、TSV、JSONL、日志、纯文字 DOCX 或文本 PDF。最多 100 份，共 32 MiB，单份最多 24 MiB，纯文本合计最多 8 MiB。",
     pick: "选择文件", replace: "全部替换", clear: "清空", encoding: "选择或整批替换时的编码",
     literal: "只找完全相同的字串（忽略大小写）", loading: "正在建立本地索引…",
@@ -128,9 +246,22 @@ function createFileSearch() {
     office: "Word 按正文段落、PDF 按页提取可读文字。图片、扫描内容、版式和阅读顺序请核对原文。",
     retained: "保留原来选择的文件，未替换。",
     append: "追加文件", update: "换一份", remove: "移除", removePrompt: "从本页移除文件？磁盘上的原件会保留。\n",
+    undo: "撤销上次更改", sync: "批量更新", comparing: "正在核对文件内容…", stop: "停止导入",
+    plan: (n, m, same, kept) => "替换 " + n + " 份，新增 " + m + " 份。内容相同 " + same + " 份，未选中的 " + kept + " 份保留。",
+    replaceOne: "替换", addOne: "新增", apply: "确认更新", cancel: "取消", unchanged: "内容相同，无需更新。",
+    shelf: "本浏览器恢复点", pin: "保存恢复点", forget: "删除恢复点",
+    current: "打开最新", previous: "打开上一版", none: "暂无恢复点。", storing: "正在保存恢复点…",
+    localNote: "手动保留最近两版。仅限同一浏览器和地址，清除网站数据可能丢失。长期保存请下载资料库。",
+    consent: "将全部原件、文件元数据、检索词和模式以未加密形式保存在当前浏览器？共用电脑或同地址的其他程序可能读到。只保留最近两版。\n",
+    forgetConfirm: "删除此地址在本浏览器中的所有恢复点？本页文件和已下载的资料库会保留。",
+    snapshot: (date, n) => date + " · " + n + " 份",
+    saved: "已保存本次快照。后续修改需重新保存。", forgotten: "本浏览器的恢复点已删除。",
     open: "打开资料库", archive: "保存资料库", privacy: "保存未加密的资料库？文件包含全部原件（含元数据）和当前检索词。请保存在私人位置。",
     ids: "本次要求片段中同时包含完整编号", noIds: "没有同时包含这些完整编号的片段。请核对编号或分别查找。",
     errors: {
+      storage: "无法使用浏览器存储。请检查可用空间和网站权限，或直接下载资料库。",
+      cancelled: "已停止导入。",
+      stale: "其他标签页已修改恢复点，本次操作已取消。请核对最新版本后再试。",
       library: "无法打开资料库。请选择本工具保存的完整 .evidence 或 .evidence.json 文件。",
       single: "替换一份文件时，请只选择一份新文件。",
       officeText: "Word 和 PDF 文字量过大。请按文件或页码拆分后检索。",
@@ -150,7 +281,7 @@ function createFileSearch() {
       failed: "本地检索未能完成，请在 localhost 或 127.0.0.1 使用最新浏览器重试。",
     },
   } : {
-    entry: "Search my files", title: "My files", hint: "Files stay in this tab and clear on corpus change or reload.",
+    entry: "Search my files", title: "My files", hint: "Files stay in this tab by default. Save a library or checkpoint before reloading.",
     accepted: "TXT, Markdown, CSV, TSV, JSONL, logs, plain DOCX or text PDF. Up to 100 files, 24 MiB each and 32 MiB total. Plain text up to 8 MiB combined.",
     pick: "Choose files", replace: "Replace all", clear: "Clear", encoding: "Text encoding for new file sets",
     literal: "Exact substring only (case insensitive)", loading: "Indexing in this tab…",
@@ -164,9 +295,22 @@ function createFileSearch() {
     office: "Word body paragraphs and PDF page text only. Verify images, scans, formatting and reading order in the source.",
     retained: "The previous file set is still active.",
     append: "Add files", update: "Replace", remove: "Remove", removePrompt: "Remove this file from the tab? The original stays on disk.\n",
+    undo: "Undo last change", sync: "Batch update", comparing: "Comparing files…", stop: "Stop import",
+    plan: (n, m, same, kept) => "Replace " + n + " · Add " + m + " · Identical " + same + " · Unselected files kept " + kept,
+    replaceOne: "Replace", addOne: "Add", apply: "Apply update", cancel: "Cancel", unchanged: "Identical content. No updates needed.",
+    shelf: "Browser checkpoints", pin: "Save checkpoint", forget: "Delete checkpoints",
+    current: "Open latest", previous: "Open previous", none: "No saved copies.", storing: "Saving checkpoint…",
+    localNote: "Manually save up to two versions for this browser and address. Clearing site data may remove both. Download a library for long-term use.",
+    consent: "Keep all originals, metadata, query and mode unencrypted in this browser? Other people on this computer or apps at the same address could read them. Only the last two versions are kept.\n",
+    forgetConfirm: "Delete all checkpoints for this address in this browser? The open files and downloads will remain.",
+    snapshot: (date, n) => date + " · " + n + " files",
+    saved: "Checkpoint saved. Save again after editing.", forgotten: "Browser checkpoints deleted.",
     open: "Open library", archive: "Save library", privacy: "Save an unencrypted library containing all original files (including metadata) and your current query? Choose a private location.",
     ids: "Each excerpt must contain all of these full IDs", noIds: "No excerpt contains all the full IDs. Check the IDs or search separately.",
     errors: {
+      storage: "Browser storage unavailable. Check free space and site permissions, or download a library.",
+      cancelled: "Import stopped.",
+      stale: "Another tab changed the checkpoints. This action was cancelled. Check the latest version and try again.",
       library: "Cannot open library. Choose an intact .evidence or .evidence.json file saved here.",
       single: "Choose one file to replace this document.",
       officeText: "Too much extracted text. Split the Word or PDF files into smaller batches.",
@@ -209,6 +353,21 @@ function createFileSearch() {
   const actions = element("div", "", "file-actions");
   const pick = button(strings.pick, () => pickFiles("replace"));
   const append = button(strings.append, () => pickFiles("append"), "add-files");
+  const sync = button(strings.sync, () => pickFiles("sync"), "sync-files");
+  const undo = button(strings.undo, () => loadFiles(previous.files, "undo"), "undo-files");
+  const comparison = element("section", "", "file-comparison");
+  const shelf = element("details", "", "file-recovery");
+  const shelfList = element("div", "");
+  const shelfStatus = element("p", "");
+  shelfStatus.setAttribute("role", "status");
+  const pin = button(strings.pin, () => useRecovery("store"), "pin-files");
+  const forget = button(strings.forget, () => useRecovery("forget"), "forget-files");
+  const shelfActions = element("div", "", "file-actions");
+  shelfActions.append(pin, forget);
+  shelf.append(element("summary", strings.shelf), element("p", strings.localNote), shelfList, shelfActions, shelfStatus);
+  shelf.addEventListener("toggle", () => {
+    if (shelf.open && !shelfBusy) useRecovery("list");
+  });
   const library = document.createElement("input");
   library.type = "file";
   library.accept = ".json,.evidence";
@@ -219,8 +378,9 @@ function createFileSearch() {
   });
   const openLibrary = button(strings.open, () => library.click(), "open-library");
   const saveLibrary = button(strings.archive, saveCollection, "save-library");
-  const clear = button(strings.clear, reset);
-  actions.append(pick, append, openLibrary, saveLibrary, clear);
+  const clear = button(strings.clear, () => reset(), "clear-files");
+  const stop = button(strings.stop, () => cancelImport?.(), "stop-files");
+  actions.append(pick, append, sync, openLibrary, saveLibrary, undo, stop, clear);
   const feedback = element("p", "");
   feedback.setAttribute("role", "status");
   const summary = document.createElement("details");
@@ -230,7 +390,7 @@ function createFileSearch() {
   literal.type = "checkbox";
   literalLabel.prepend(literal);
   literal.addEventListener("change", clearResult);
-  panel.append(element("p", strings.hint), element("p", strings.accepted), encodingLabel, input, summary, actions, feedback, officeNote, literalLabel);
+  panel.append(element("p", strings.hint), element("p", strings.accepted), encodingLabel, input, summary, shelf, comparison, actions, feedback, officeNote, literalLabel);
   const pageTools = element("div", "", "file-actions");
   evidence.before(pageTools);
   const emptyHint = emptyState.lastElementChild;
@@ -246,6 +406,13 @@ function createFileSearch() {
   let extracted = new Map();
   let action = "replace";
   let lastResult;
+  let previous;
+  let pending;
+  let cancelImport;
+  let session = 0;
+  let versions = [];
+  let shelfBusy = false;
+  let shelfReady = false;
 
   function button(text, action, className = "") {
     const node = element("button", text, className);
@@ -254,7 +421,22 @@ function createFileSearch() {
     return node;
   }
 
-  function reset() {
+  function capture() {
+    if (!corpus) return;
+    return { files: originals, encoding: corpus.encoding, query: questionInput.value, literal: literal.checked };
+  }
+
+  function reset(restore) {
+    session++;
+    cancelImport = null;
+    previous = restore;
+    pending?.abort();
+    pending = null;
+    comparison.replaceChildren();
+    shelf.open = false;
+    shelfStatus.textContent = "";
+    shelfList.replaceChildren();
+    shelfReady = false;
     input.multiple = true;
     worker?.terminate();
     clearTimeout(timer);
@@ -299,10 +481,15 @@ function createFileSearch() {
   }
 
   function manageFiles(active) {
+    active = active || Boolean(pending) || Boolean(loading) || shelfBusy;
     pick.disabled = openLibrary.disabled = encoding.disabled = active;
-    clear.disabled = !active && !corpus;
-    append.hidden = saveLibrary.hidden = !corpus;
-    append.disabled = saveLibrary.disabled = active;
+    clear.disabled = active || (!corpus && !previous);
+    stop.hidden = !cancelImport;
+    append.hidden = saveLibrary.hidden = sync.hidden = pin.hidden = !corpus;
+    append.disabled = saveLibrary.disabled = sync.disabled = undo.disabled = active;
+    undo.hidden = !previous;
+    forget.hidden = !shelfReady || !versions.length;
+    shelf.querySelectorAll("button").forEach((item) => { item.disabled = active || !shelfReady; });
     summary.querySelectorAll("button").forEach((item) => { item.disabled = active; });
   }
 
@@ -318,7 +505,7 @@ function createFileSearch() {
       const replace = button(strings.update, () => pickFiles(index));
       const remove = button(strings.remove, () => {
         if (!window.confirm(strings.removePrompt + item.name)) return;
-        if (files.length === 1) reset();
+        if (files.length === 1) reset(capture());
         else loadFiles(originals.filter((_, i) => i !== index), "remove");
       });
       for (const control of [replace, remove]) {
@@ -335,15 +522,134 @@ function createFileSearch() {
     const files = [...input.files];
     input.value = "";
     input.multiple = true;
-    if (files.length) loadFiles(files, action);
+    if (files.length && action === "sync") reviewUpdates(files);
+    else if (files.length) loadFiles(files, action);
     action = "replace";
   });
 
+  async function reviewUpdates(selected) {
+    if (!corpus || pending || loading || shelfBusy) return;
+    const task = new AbortController();
+    pending = task;
+    cancelImport = () => {
+      task.abort();
+      finish();
+      feedback.textContent = strings.errors.cancelled;
+    };
+    manageFiles(true);
+    feedback.classList.remove("error");
+    feedback.textContent = strings.comparing;
+    function finish() {
+      cancelImport = null;
+      pending = null;
+      comparison.replaceChildren();
+      manageFiles(false);
+    }
+    try {
+      const plan = await planUpdates(originals, corpus.files, selected, task.signal);
+      if (task.signal.aborted) return;
+      cancelImport = null;
+      stop.hidden = true;
+      if (!plan.changed.length && !plan.added.length) {
+        feedback.textContent = strings.unchanged;
+        finish();
+        return;
+      }
+      feedback.textContent = "";
+      const label = strings.plan(plan.changed.length, plan.added.length, plan.identical, plan.retained);
+      const list = element("ul", "");
+      for (const { name, old } of plan.changed) {
+        list.append(element("li", strings.replaceOne + " · " + (old === name ? name : old + " → " + name)));
+      }
+      for (const name of plan.added) list.append(element("li", strings.addOne + " · " + name));
+      const buttons = element("div", "", "file-actions");
+      const apply = button(strings.apply, () => {
+        finish();
+        loadFiles(plan.merged, "sync");
+      }, "apply-updates");
+      buttons.append(apply, button(strings.cancel, finish, "cancel-updates"));
+      comparison.replaceChildren(element("p", label), list, buttons);
+      apply.focus();
+    } catch (error) {
+      if (task.signal.aborted) return;
+      finish();
+      feedback.classList.add("error");
+      feedback.textContent = (error.file ? error.file + " · " : "") + (strings.errors[error.message] || strings.errors.failed);
+    }
+  }
+
+  function renderRecovery() {
+    shelfList.replaceChildren();
+    if (!versions.length) shelfList.append(element("p", strings.none));
+    versions.forEach(({ time, count }, i) => {
+      const row = element("div", "", "file-actions");
+      const date = new Date(time).toLocaleString(isChinese ? "zh-CN" : "en");
+      row.append(button(i ? strings.previous : strings.current, () => useRecovery(i), i ? "restore-previous" : "restore-latest"),
+        element("span", strings.snapshot(date, count)));
+      shelfList.append(row);
+    });
+  }
+
+  async function useRecovery(operation) {
+    if (shelfBusy || (operation !== "list" && (!shelfReady || pending || loading))) return;
+    if (operation === "store" && (!corpus || !window.confirm(strings.consent + location.origin))) return;
+    if (operation === "forget" && !window.confirm(strings.forgetConfirm)) return;
+    const expected = versions[0]?.id;
+    const active = corpus;
+    const owner = session;
+    let restore;
+    shelfBusy = true;
+    shelfStatus.classList.remove("error");
+    shelfStatus.textContent = operation === "store" ? strings.storing : "";
+    manageFiles(true);
+    try {
+      if (operation === "store") {
+        const copy = capture();
+        const packed = await packLibrary(copy.files, copy.encoding, copy.query.trim(), copy.literal, active.files);
+        if (owner !== session || active !== corpus) return;
+        versions = await recoveryStore("store", expected, {
+          id: crypto.randomUUID(), time: Date.now(), count: active.files.length,
+          archive: typeof packed === "string" ? new Blob([packed]) : packed,
+        });
+        shelfStatus.textContent = strings.saved;
+      } else if (typeof operation === "number") {
+        restore = await recoveryStore(operation, expected);
+        if (!(restore instanceof Blob)) throw new Error("library");
+      } else {
+        versions = await recoveryStore(operation, expected);
+        if (operation === "forget") shelfStatus.textContent = strings.forgotten;
+      }
+      shelfReady = true;
+      renderRecovery();
+    } catch (error) {
+      shelfStatus.classList.add("error");
+      shelfStatus.textContent = strings.errors[error.message] || strings.errors.storage;
+      if (error.message === "stale" || operation === "list") {
+        shelfReady = false;
+        shelfList.replaceChildren();
+        if (error.message === "stale") {
+          try {
+            versions = await recoveryStore("list");
+            renderRecovery();
+            shelfReady = true;
+          } catch { shelfStatus.textContent = strings.errors.storage; }
+        }
+      }
+    } finally {
+      shelfBusy = false;
+      manageFiles(false);
+    }
+    if (restore && owner === session && active === corpus) loadFiles([restore], "open");
+  }
+
   async function loadFiles(selected, operation) {
     if (loading || profile.value !== "local") return;
+    const before = capture();
+    const resultBefore = lastResult;
     clearResult();
     feedback.textContent = strings.loading;
     feedback.classList.remove("error");
+    cancelImport = () => failed("cancelled");
     manageFiles(true);
     submitButton.disabled = true;
     const task = new AbortController();
@@ -355,10 +661,13 @@ function createFileSearch() {
       task.abort();
       loading?.terminate();
       loading = null;
-      feedback.classList.add("error");
+      cancelImport = null;
+      feedback.classList.toggle("error", code !== "cancelled");
       feedback.textContent = (file ? file + " · " : "") + (strings.errors[code] || strings.errors.failed) + (corpus ? " " + strings.retained : "");
       manageFiles(false);
       busy(false);
+      if (resultBefore && !lastResult && questionInput.value.trim() === resultBefore.query &&
+          literal.checked === before.literal) ask(resultBefore.query, resultBefore.offset);
     }
     try {
       const candidate = new Worker("/local-worker.js");
@@ -366,7 +675,10 @@ function createFileSearch() {
       let restored;
       let files = selected;
       let selectedEncoding = encoding.value;
-      if (operation === "open") {
+      if (operation === "undo") {
+        restored = previous;
+        selectedEncoding = restored.encoding;
+      } else if (operation === "open") {
         restored = await unpackLibrary(selected[0], task.signal);
         files = restored.files;
         selectedEncoding = restored.encoding;
@@ -379,24 +691,20 @@ function createFileSearch() {
         }
       }
       checkFiles(files);
-      if (!restored) {
+      if (!restored && operation !== "sync") {
         // Snapshot one file at a time. Reuse only the same immutable File
         // objects, never a name that may now point to an edited document.
         const snapshots = [];
         for (const file of files) {
           task.signal.throwIfAborted();
-          try {
-            snapshots.push(originals.includes(file) ? file : new File([await file.arrayBuffer()], file.name));
-          } catch {
-            throw Object.assign(new Error("unreadable"), { file: file.name });
-          }
+          snapshots.push(originals.includes(file) ? file : await snapshot(file));
         }
         files = snapshots;
       }
       if (task.signal.aborted) return;
       candidate.onerror = () => {
         if (worker === candidate) {
-          reset();
+          reset(capture());
           feedback.classList.add("error");
           feedback.textContent = strings.errors.failed;
         } else if (loading === candidate) failed("failed");
@@ -410,6 +718,7 @@ function createFileSearch() {
           worker?.terminate();
           clearTimeout(timer);
           worker = candidate;
+          previous = operation === "undo" ? null : before;
           corpus = data;
           originals = files;
           extracted = new Map(files.filter((file) => documents.has(file.name)).map((file) => [file, documents.get(file.name)]));
@@ -420,6 +729,7 @@ function createFileSearch() {
           }
           officeNote.hidden = !data.files.some((item) => item.unit);
           loading = null;
+          cancelImport = null;
           pick.textContent = strings.replace;
           feedback.textContent = "";
           renderFiles();

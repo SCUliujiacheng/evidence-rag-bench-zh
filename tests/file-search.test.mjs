@@ -113,6 +113,37 @@ test("complete IDs are required together, even across clipped windows", async ()
 });
 
 const librarySource = readFileSync(new URL("../src/evidence_rag_bench/ui/my-files.js", import.meta.url), "utf8");
+const { planUpdates } = runInNewContext(librarySource + "\n({planUpdates})", { crypto: webcrypto, File });
+
+test("batch updates freeze same-size edits and retain unselected and identical originals", async () => {
+  const current = [input("É.txt", "before"), input("code.csv", "same"), input("stay.log", "stay")];
+  const meta = (await worker()(load(current))).files;
+  const update = input("e\u0301.TXT", "edited");
+  const plan = await planUpdates(current, meta, [input("CODE.csv", "same"), input("plus.md", "extra"), update]);
+  update.arrayBuffer = () => { throw new Error("disk changed"); };
+  assert.equal(plan.changed[0].old, "É.txt");
+  assert.equal(plan.changed[0].name, "e\u0301.TXT");
+  assert.equal(plan.added[0], "plus.md");
+  assert.equal(plan.identical, 1);
+  assert.equal(plan.retained, 1);
+  assert.equal(await plan.merged[0].text(), "edited");
+  assert.equal(plan.merged[1], current[1]);
+  assert.equal(plan.merged[2], current[2]);
+  assert.equal(await plan.merged[3].text(), "extra");
+  assert.equal(await current[0].text(), "before");
+});
+
+test("a cancelled, ambiguous, unreadable or oversized batch cannot mutate the previous set", async () => {
+  const current = [input("old.txt", "keep")];
+  const meta = (await worker()(load(current))).files;
+  const signal = AbortSignal.abort();
+  await assert.rejects(planUpdates(current, meta, [input("old.txt", "new")], signal), /abort/i);
+  await assert.rejects(planUpdates(current, meta, [input("old.txt", "a"), input("Old.TXT", "b")]), /duplicate/);
+  await assert.rejects(planUpdates(current, meta, [{ name: "old.txt", size: 4 }]), /unreadable/);
+  await assert.rejects(planUpdates(current, meta, [{ name: "extra.txt", size: 8 * 1024 * 1024 }]), /size/);
+  assert.equal(await current[0].text(), "keep");
+  assert.equal(current.length, 1);
+});
 const {packLibrary, unpackLibrary, libraryChecksum} = runInNewContext(
   librarySource + "\n({packLibrary, unpackLibrary, libraryChecksum})",
   { crypto: webcrypto, File, Blob, TextEncoder, atob, btoa }
